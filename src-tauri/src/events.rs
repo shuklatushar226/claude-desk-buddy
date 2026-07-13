@@ -36,6 +36,8 @@ impl RingBuffer {
     pub fn recent(&self, n: usize) -> Vec<StoredEvent> {
         self.items.iter().rev().take(n).cloned().collect()
     }
+    // No production call site yet; kept as standard collection API and exercised by tests.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
