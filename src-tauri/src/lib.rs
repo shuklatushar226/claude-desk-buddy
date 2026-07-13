@@ -30,8 +30,6 @@ pub fn run() {
             let shared = Arc::new(AppState::new(now_ms()));
             app.manage(shared.clone());
 
-            let _ = app.emit("buddy://mood", shared.mood.lock().unwrap().mood());
-
             let handle = app.handle().clone();
             let server_state = shared.clone();
             tauri::async_runtime::spawn(server::run(handle, server_state));

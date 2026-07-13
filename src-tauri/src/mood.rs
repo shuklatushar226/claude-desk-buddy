@@ -23,6 +23,8 @@ impl MoodEngine {
         Self { mood: Mood::Idle, last_event_ms: now_ms }
     }
 
+    // Getter used in tests; kept for future frontend mood-sync.
+    #[allow(dead_code)]
     pub fn mood(&self) -> Mood {
         self.mood
     }
