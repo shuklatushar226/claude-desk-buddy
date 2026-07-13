@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
+import { getCurrentWindow, PhysicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { buildSpark } from "./spark.js";
 
@@ -24,7 +24,33 @@ await win.onMoved(({ payload }) => {
   invoke("save_position", { x: payload.x, y: payload.y });
 });
 
-function onSparkClick() {}
+const card = document.getElementById("card");
+let cardOpen = false;
+const MOOD = () => document.body.dataset.mood;
+
+async function onSparkClick() {
+  if (cardOpen) return closeCard();
+  const events = await invoke("recent_events", { n: 5 });
+  card.innerHTML =
+    `<div class="card-head">mood: ${MOOD()}</div>` +
+    (events.length
+      ? events.map((s) => `<div class="row">${s.event.type}${s.event.detail ? " — " + s.event.detail : ""}</div>`).join("")
+      : `<div class="row muted">no activity yet</div>`);
+  await win.setSize(new LogicalSize(300, 260));
+  card.hidden = false;
+  cardOpen = true;
+}
+
+async function closeCard() {
+  card.hidden = true;
+  cardOpen = false;
+  await win.setSize(new LogicalSize(160, 160));
+}
+
+// Click-away: clicking outside the card (and not on the spark) closes it.
+document.addEventListener("mousedown", (e) => {
+  if (cardOpen && !card.contains(e.target) && !spark.contains(e.target)) closeCard();
+});
 
 // Drag vs click: a movement past a small threshold while pressed starts an OS
 // window drag; a press with no such movement is treated as a click.
