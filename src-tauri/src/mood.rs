@@ -107,4 +107,18 @@ mod tests {
         m.tick(120_000);
         assert_eq!(m.apply("Weird", 130_000), Mood::Idle);
     }
+
+    #[test]
+    fn unknown_event_rebases_activity_clock() {
+        let mut m = MoodEngine::new(0);
+        m.apply("Stop", 100);
+        // An unknown event at t=5_000 must reset the decay clock to 5_000.
+        m.apply("Weird", 5_000);
+        // 7_999ms after the unknown event: still within cooldown -> stays Happy.
+        assert_eq!(m.tick(5_000 + 7_999), Mood::Happy);
+        // 8_000ms after the unknown event: cooldown elapsed -> Idle.
+        // (If the clock had NOT rebased off the unknown event, this would already
+        // be Idle at 7_999 and the assertion above would have failed.)
+        assert_eq!(m.tick(5_000 + 8_000), Mood::Idle);
+    }
 }
