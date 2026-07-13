@@ -26,21 +26,36 @@ await win.onMoved(({ payload }) => {
 
 function onSparkClick() {}
 
-// Drag vs click: dragging starts once the pointer moves while pressed.
+// Drag vs click: a movement past a small threshold while pressed starts an OS
+// window drag; a press with no such movement is treated as a click.
 let pressed = false;
 let dragged = false;
+let startX = 0;
+let startY = 0;
+const DRAG_THRESHOLD = 4; // px
 const spark = document.getElementById("spark");
-spark.addEventListener("mousedown", () => {
+
+spark.addEventListener("mousedown", (e) => {
   pressed = true;
   dragged = false;
+  startX = e.clientX;
+  startY = e.clientY;
 });
-spark.addEventListener("mousemove", () => {
-  if (pressed && !dragged) {
+
+// Listen on window (not the small spark element) so fast drags that leave the
+// spark bounds are still detected.
+window.addEventListener("mousemove", (e) => {
+  if (!pressed || dragged) return;
+  if (
+    Math.abs(e.clientX - startX) > DRAG_THRESHOLD ||
+    Math.abs(e.clientY - startY) > DRAG_THRESHOLD
+  ) {
     dragged = true;
     win.startDragging();
   }
 });
+
 window.addEventListener("mouseup", () => {
-  if (pressed && !dragged) onSparkClick(); // defined in Task 8
+  if (pressed && !dragged) onSparkClick();
   pressed = false;
 });
