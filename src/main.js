@@ -30,6 +30,7 @@ const MOOD = () => document.body.dataset.mood;
 
 async function onSparkClick() {
   if (cardOpen) return closeCard();
+  cardOpen = true;
   const events = await invoke("recent_events", { n: 5 });
   card.innerHTML =
     `<div class="card-head">mood: ${MOOD()}</div>` +
@@ -38,7 +39,6 @@ async function onSparkClick() {
       : `<div class="row muted">no activity yet</div>`);
   await win.setSize(new LogicalSize(300, 260));
   card.hidden = false;
-  cardOpen = true;
 }
 
 async function closeCard() {
