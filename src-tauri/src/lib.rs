@@ -3,6 +3,7 @@ mod mood;
 mod server;
 mod state;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
@@ -20,6 +21,23 @@ fn now_ms() -> u64 {
 #[tauri::command]
 fn recent_events(state: tauri::State<'_, Arc<AppState>>, n: usize) -> Vec<StoredEvent> {
     state.recent(n)
+}
+
+fn position_path(app: &tauri::AppHandle) -> PathBuf {
+    let dir = app.path().app_config_dir().unwrap();
+    std::fs::create_dir_all(&dir).ok();
+    dir.join("position.json")
+}
+
+#[tauri::command]
+fn save_position(app: tauri::AppHandle, x: i32, y: i32) {
+    let _ = std::fs::write(position_path(&app), format!("[{x},{y}]"));
+}
+
+#[tauri::command]
+fn load_position(app: tauri::AppHandle) -> Option<(i32, i32)> {
+    let raw = std::fs::read_to_string(position_path(&app)).ok()?;
+    serde_json::from_str::<(i32, i32)>(&raw).ok()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -50,7 +68,11 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![recent_events])
+        .invoke_handler(tauri::generate_handler![
+            recent_events,
+            save_position,
+            load_position
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
