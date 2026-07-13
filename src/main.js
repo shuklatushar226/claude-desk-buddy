@@ -4,8 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { buildSpark } from "./spark.js";
 
 const stage = document.getElementById("stage");
-stage.innerHTML = "";
-stage.appendChild(buildSpark());
+stage.replaceChildren(buildSpark());
 
 document.body.dataset.mood = "idle";
 
@@ -32,11 +31,26 @@ async function onSparkClick() {
   if (cardOpen) return closeCard();
   cardOpen = true;
   const events = await invoke("recent_events", { n: 5 });
-  card.innerHTML =
-    `<div class="card-head">mood: ${MOOD()}</div>` +
-    (events.length
-      ? events.map((s) => `<div class="row">${s.event.type}${s.event.detail ? " — " + s.event.detail : ""}</div>`).join("")
-      : `<div class="row muted">no activity yet</div>`);
+  card.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "card-head";
+  head.textContent = `mood: ${MOOD()}`;
+  card.appendChild(head);
+  if (events.length) {
+    for (const s of events) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.textContent = s.event.detail
+        ? `${s.event.type} — ${s.event.detail}`
+        : s.event.type;
+      card.appendChild(row);
+    }
+  } else {
+    const row = document.createElement("div");
+    row.className = "row muted";
+    row.textContent = "no activity yet";
+    card.appendChild(row);
+  }
   await win.setSize(new LogicalSize(300, 260));
   card.hidden = false;
 }
