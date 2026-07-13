@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 mod events;
 
+#[allow(dead_code)]
+mod mood;
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
