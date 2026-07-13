@@ -1,3 +1,22 @@
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 #stage { display: flex; align-items: center; justify-content: center; height: 100vh; }
-#placeholder { width: 80px; height: 80px; border-radius: 50%; background: #d97757; }
+#spark { width: 96px; height: 96px; transition: transform .3s ease; }
+#burst { fill: #d97757; transition: fill .4s ease; transform-origin: 50% 50%; }
+.eye { fill: #1a1a1a; }
+
+/* Idle: gentle bob */
+body[data-mood="idle"] #spark { animation: bob 3s ease-in-out infinite; }
+/* Focused: steady pulse, cooler tint */
+body[data-mood="focused"] #burst { fill: #c96442; animation: pulse 1.2s ease-in-out infinite; }
+/* Happy: quick spin-bounce */
+body[data-mood="happy"] #spark { animation: hop .5s ease; }
+body[data-mood="happy"] #burst { fill: #e8a04d; }
+/* Concerned: droop + desaturate */
+body[data-mood="concerned"] #spark { transform: translateY(6px) rotate(-6deg); }
+body[data-mood="concerned"] #burst { fill: #8a8f98; }
+/* Sleeping: dim, slow bob */
+body[data-mood="sleeping"] #spark { animation: bob 5s ease-in-out infinite; opacity: .5; }
+
+@keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+@keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.08); } }
+@keyframes hop { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-14px) rotate(20deg); } 100% { transform: translateY(0) rotate(0); } }
