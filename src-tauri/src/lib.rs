@@ -1,5 +1,7 @@
 mod events;
+mod fleet;
 mod mood;
+mod redact;
 mod server;
 mod state;
 
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 use events::StoredEvent;
+use fleet::TermInfo;
 use state::AppState;
 
 #[cfg(target_os = "macos")]
@@ -179,6 +182,78 @@ fn recent_events(state: tauri::State<'_, Arc<AppState>>, n: usize) -> Vec<Stored
     state.recent(n)
 }
 
+/// Click-to-beeline: acknowledge the longest-waiting beckon and raise the exact
+/// terminal pane the agent is blocked in. Returns true if it beelined.
+#[tauri::command]
+fn beeline_worst(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppState>>) -> bool {
+    let Some(target) = state.worst_beckon() else {
+        return false;
+    };
+    let now = now_ms();
+    state.ack(&target.key, now);
+    raise_terminal(&target.term, &target.cwd);
+    // Reflect the acknowledgement on the spark immediately.
+    let _ = app.emit("buddy://mood", state.tick(now));
+    true
+}
+
+/// Best-effort raise of the terminal an agent is blocked in — tmux by pane,
+/// iTerm2 by session id, Terminal.app by tty — falling back to opening the cwd.
+/// (macOS will prompt once for Automation permission to control the terminal.)
+///
+/// Terminal identities come from the shell env at hook time and are interpolated
+/// into AppleScript, so they are strictly validated first (a poisoned
+/// `ITERM_SESSION_ID`/tty must never become executable AppleScript). tmux args go
+/// straight to the binary (no shell), so they carry no injection risk.
+fn raise_terminal(term: &TermInfo, cwd: &str) {
+    use std::process::Command;
+    if is_tmux_pane(&term.tmux) {
+        let _ = Command::new("tmux").args(["select-pane", "-t", &term.tmux]).status();
+        let _ = Command::new("tmux").args(["switch-client", "-t", &term.tmux]).status();
+        return; // a pane switch is a terminal action — don't also pop Finder.
+    }
+    if let Some(id) = iterm_session_id(&term.iterm) {
+        let script = format!(
+            "tell application \"iTerm2\"\n  activate\n  repeat with w in windows\n    repeat with t in tabs of w\n      repeat with s in sessions of t\n        if id of s is \"{id}\" then\n          select w\n          tell t to select\n          tell s to select\n          return\n        end if\n      end repeat\n    end repeat\n  end repeat\nend tell"
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        return;
+    }
+    if is_safe_tty(&term.tty) {
+        let script = format!(
+            "tell application \"Terminal\"\n  activate\n  repeat with w in windows\n    repeat with t in tabs of w\n      if tty of t is \"{}\" then\n        set selected tab of w to t\n        set frontmost of w to true\n        return\n      end if\n    end repeat\n  end repeat\nend tell",
+            term.tty
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        return;
+    }
+    if !cwd.is_empty() {
+        let _ = Command::new("open").arg(cwd).status();
+    }
+}
+
+fn is_tmux_pane(s: &str) -> bool {
+    !s.is_empty() && s.starts_with('%') && s[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// $ITERM_SESSION_ID is "w0t0p0:UUID"; iTerm's session `id` is the trailing UUID.
+/// Returns it only if it is a safe identifier (alphanumeric + '-').
+fn iterm_session_id(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let id = raw.rsplit(':').next().unwrap_or(raw);
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_safe_tty(s: &str) -> bool {
+    s.starts_with("/dev/tty") && s.len() > 8 && s["/dev/".len()..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 fn position_path(app: &tauri::AppHandle) -> PathBuf {
     let dir = app.path().app_config_dir().unwrap();
     std::fs::create_dir_all(&dir).ok();
@@ -216,7 +291,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let shared = Arc::new(AppState::new(now_ms()));
+            let shared = Arc::new(AppState::new());
             app.manage(shared.clone());
 
             if let Some(window) = app.get_webview_window("main") {
@@ -260,23 +335,31 @@ pub fn run() {
             {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::TrayIconBuilder;
+                let mute = MenuItem::with_id(app, "mute", "Mute / unmute notifications", true, None::<&str>)?;
+                let snooze = MenuItem::with_id(app, "snooze", "Snooze notifications 30 min", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&quit])?;
+                let menu = Menu::with_items(app, &[&mute, &snooze, &quit])?;
                 let _tray = TrayIconBuilder::with_id("buddy-tray")
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("claude-desk-buddy")
                     .menu(&menu)
-                    .on_menu_event(|app, event| {
-                        if event.id().as_ref() == "quit" {
-                            app.exit(0);
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "quit" => app.exit(0),
+                        "mute" => {
+                            let muted = app.state::<Arc<AppState>>().toggle_mute();
+                            eprintln!("[buddy] notifications {}", if muted { "muted" } else { "unmuted" });
                         }
+                        "snooze" => {
+                            app.state::<Arc<AppState>>().snooze(now_ms() + 30 * 60 * 1000);
+                        }
+                        _ => {}
                     })
                     .build(app)?;
             }
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![recent_events, save_position])
+        .invoke_handler(tauri::generate_handler![recent_events, save_position, beeline_worst])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

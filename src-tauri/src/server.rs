@@ -21,17 +21,16 @@ fn now_ms() -> u64 {
 }
 
 async fn post_event(State(ctx): State<Ctx>, Json(event): Json<Event>) -> &'static str {
-    let (stored, mood) = ctx.state.ingest(event.clone(), now_ms());
+    let now = now_ms();
+    let (stored, mood, notify) = ctx.state.ingest(event, now);
     let _ = ctx.handle.emit("buddy://event", &stored);
     let _ = ctx.handle.emit("buddy://mood", mood);
-    if event.r#type == "Error" {
-        let _ = ctx
-            .handle
-            .notification()
-            .builder()
-            .title("claude-desk-buddy")
-            .body(event.detail.clone().unwrap_or_else(|| "Something errored".into()))
-            .show();
+    // The native notification is the only channel that pierces fullscreen —
+    // the governor rations it (dedupe / cooldown / mute / snooze).
+    if let Some(n) = notify {
+        if ctx.state.governor_should_notify(&n.dedupe_key, now) {
+            let _ = ctx.handle.notification().builder().title(n.title).body(n.body).show();
+        }
     }
     "ok"
 }

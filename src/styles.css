@@ -27,7 +27,13 @@ body[data-mood="concerned"] #spark { transform: translateY(6px) rotate(-6deg); }
 body[data-mood="concerned"] #burst { fill: #8a8f98; }
 /* Sleeping: dim, slow bob */
 body[data-mood="sleeping"] #spark { animation: bob 5s ease-in-out infinite; opacity: .5; }
+/* Beckon: AN AGENT NEEDS YOU — distinct electric violet, urgent lean+wave, wide eyes.
+   Deliberately unlike every other state so it reads as the one urgent signal. */
+body[data-mood="beckon"] #spark { animation: beckon .7s ease-in-out infinite; }
+body[data-mood="beckon"] #burst { fill: #7c6cff; }
+body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box; transform-origin: center; }
 
 @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
 @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.08); } }
 @keyframes hop { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-14px) rotate(20deg); } 100% { transform: translateY(0) rotate(0); } }
+@keyframes beckon { 0%,100% { transform: rotate(-9deg) translateX(-2px); } 50% { transform: rotate(9deg) translateX(2px); } }

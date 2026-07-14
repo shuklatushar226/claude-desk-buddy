@@ -61,6 +61,16 @@ async function closeCard() {
   await win.setSize(new LogicalSize(160, 160));
 }
 
+// A click on a beckoning spark beelines you to the blocked terminal (and
+// acknowledges it); otherwise it opens the activity card.
+async function handleSparkClick() {
+  if (MOOD() === "beckon") {
+    const went = await invoke("beeline_worst");
+    if (went) return;
+  }
+  onSparkClick();
+}
+
 // Live-refresh the activity card when a new event arrives while it's open,
 // so the buddy feels reactive rather than a snapshot frozen at click time.
 await listen("buddy://event", async () => {
@@ -102,6 +112,6 @@ window.addEventListener("mousemove", (e) => {
 });
 
 window.addEventListener("mouseup", () => {
-  if (pressed && !dragged) onSparkClick();
+  if (pressed && !dragged) handleSparkClick();
   pressed = false;
 });

@@ -10,6 +10,10 @@ pub struct Event {
     pub detail: Option<String>,
     #[serde(default)]
     pub payload: serde_json::Value,
+    /// Terminal identity captured by the hook wrapper (iterm/tmux/tty), used by
+    /// the `beeline` command to raise the exact pane an agent is blocked in.
+    #[serde(default)]
+    pub term: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -49,7 +53,13 @@ mod tests {
 
     fn ev(t: &str, ms: u64) -> StoredEvent {
         StoredEvent {
-            event: Event { r#type: t.into(), source: "test".into(), detail: None, payload: serde_json::Value::Null },
+            event: Event {
+                r#type: t.into(),
+                source: "test".into(),
+                detail: None,
+                payload: serde_json::Value::Null,
+                term: serde_json::Value::Null,
+            },
             received_ms: ms,
         }
     }
