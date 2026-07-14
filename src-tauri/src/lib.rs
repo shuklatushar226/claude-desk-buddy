@@ -204,6 +204,26 @@ pub fn run() {
                 }
             });
 
+            // Menu-bar (status) icon with a Quit item. The app runs as an
+            // accessory (no Dock icon), so this is the real way to quit it —
+            // no more `pkill`.
+            {
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::TrayIconBuilder;
+                let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&quit])?;
+                let _tray = TrayIconBuilder::with_id("buddy-tray")
+                    .icon(app.default_window_icon().unwrap().clone())
+                    .tooltip("claude-desk-buddy")
+                    .menu(&menu)
+                    .on_menu_event(|app, event| {
+                        if event.id().as_ref() == "quit" {
+                            app.exit(0);
+                        }
+                    })
+                    .build(app)?;
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
