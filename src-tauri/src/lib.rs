@@ -54,7 +54,6 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
             | NSWindowCollectionBehavior::Stationary,
     );
     panel.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
-    panel.orderFrontRegardless();
 
     eprintln!(
         "[buddy] visibility set: class={:?} collectionBehavior=0x{:x} level={}",
@@ -62,6 +61,42 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
         panel.collectionBehavior().0,
         panel.level()
     );
+}
+
+/// Order the window to the front without activating (non-activating panel).
+/// Called after positioning so the window's first appearance is already on the
+/// current Space / monitor / fullscreen, not a flash on the home display.
+#[cfg(target_os = "macos")]
+fn order_front(window: &tauri::WebviewWindow) {
+    if let Ok(ptr) = window.ns_window() {
+        // SAFETY: valid live NSWindow pointer on the main thread.
+        let ns: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+        ns.orderFrontRegardless();
+    }
+}
+
+/// Place the window on the monitor the cursor is currently on, at the saved
+/// offset-within-monitor (default near the top-left). This makes the buddy
+/// launch on the screen the user is actually using, not the primary display.
+fn place_on_current_screen(window: &tauri::WebviewWindow) {
+    const W: i32 = 160;
+    const H: i32 = 160;
+    let (off_x, off_y) = read_saved_offset(window.app_handle()).unwrap_or((40, 40));
+    let Ok(cursor) = window.cursor_position() else {
+        return;
+    };
+    let target = match window.monitor_from_point(cursor.x, cursor.y) {
+        Ok(Some(m)) => m,
+        _ => match window.primary_monitor() {
+            Ok(Some(m)) => m,
+            _ => return,
+        },
+    };
+    let max_x = (target.size().width as i32 - W).max(0);
+    let max_y = (target.size().height as i32 - H).max(0);
+    let x = target.position().x + off_x.clamp(0, max_x);
+    let y = target.position().y + off_y.clamp(0, max_y);
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
 /// Periodically re-assert all-spaces behavior, high level, and front ordering on
@@ -150,14 +185,22 @@ fn position_path(app: &tauri::AppHandle) -> PathBuf {
     dir.join("position.json")
 }
 
+/// Persist the window position as an OFFSET relative to its current monitor's
+/// origin, so on the next launch we can re-apply it to whatever screen the user
+/// is on (rather than pinning it to one display's absolute coordinates).
 #[tauri::command]
 fn save_position(app: tauri::AppHandle, x: i32, y: i32) {
-    let _ = std::fs::write(position_path(&app), format!("[{x},{y}]"));
+    let (mx, my) = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .map(|m| (m.position().x, m.position().y))
+        .unwrap_or((0, 0));
+    let _ = std::fs::write(position_path(&app), format!("[{},{}]", x - mx, y - my));
 }
 
-#[tauri::command]
-fn load_position(app: tauri::AppHandle) -> Option<(i32, i32)> {
-    let raw = std::fs::read_to_string(position_path(&app)).ok()?;
+/// Read the saved offset-within-monitor written by `save_position`.
+fn read_saved_offset(app: &tauri::AppHandle) -> Option<(i32, i32)> {
+    let raw = std::fs::read_to_string(position_path(app)).ok()?;
     serde_json::from_str::<(i32, i32)>(&raw).ok()
 }
 
@@ -179,7 +222,14 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
                 make_visible_everywhere(&window);
-                // Follow the active screen across multiple monitors.
+                // Position on the screen the user is currently on, THEN show it —
+                // so it appears where they are (current Space / monitor / over a
+                // fullscreen app) instead of flashing onto the primary display.
+                place_on_current_screen(&window);
+                let _ = window.show();
+                #[cfg(target_os = "macos")]
+                order_front(&window);
+                // Follow the active screen across multiple monitors afterward.
                 spawn_screen_follow(window);
                 // Keep re-asserting front on the active space (incl. fullscreen).
                 #[cfg(target_os = "macos")]
@@ -226,11 +276,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            recent_events,
-            save_position,
-            load_position
-        ])
+        .invoke_handler(tauri::generate_handler![recent_events, save_position])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

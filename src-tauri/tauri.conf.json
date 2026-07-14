@@ -23,6 +23,7 @@
         "transparent": true,
         "alwaysOnTop": true,
         "visibleOnAllWorkspaces": true,
+        "visible": false,
         "shadow": false,
         "skipTaskbar": true
       }

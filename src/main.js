@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, PhysicalPosition, LogicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { buildSpark } from "./spark.js";
 
@@ -13,10 +13,6 @@ await listen("buddy://mood", (e) => {
 });
 
 const win = getCurrentWindow();
-
-// Restore saved position
-const saved = await invoke("load_position");
-if (saved) await win.setPosition(new PhysicalPosition(saved[0], saved[1]));
 
 // Persist on move
 await win.onMoved(({ payload }) => {

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Agent app from process launch: no Dock icon and, crucially, it never
+	     activates on launch — so it won't switch the user to the home Space or
+	     kick them out of a fullscreen app. -->
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>
