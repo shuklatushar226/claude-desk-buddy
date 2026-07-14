@@ -30,12 +30,24 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
     // SAFETY: ns_window() returns a valid NSWindow pointer while the window is
     // alive, which it is throughout setup.
     let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-    ns_window.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
+    // Full mask: canJoinAllSpaces (every Space, incl. other apps' fullscreen),
+    // fullScreenAuxiliary (admit into a fullscreen Space as an accessory), and
+    // stationary (don't get swept during Space transitions).
+    ns_window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary,
+    );
     // Float above normal AND fullscreen app content. The always-on-top level
-    // (~5) sits under a fullscreen app's window; a status/screensaver-class
-    // level keeps the buddy on top everywhere.
+    // (~5) sits under a fullscreen app's window; a screensaver-class level
+    // keeps the buddy on top everywhere.
     ns_window.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
     ns_window.orderFrontRegardless();
+    eprintln!(
+        "[buddy] visibility set: collectionBehavior=0x{:x} level={}",
+        ns_window.collectionBehavior().0,
+        ns_window.level()
+    );
 }
 
 /// Periodically re-assert all-spaces behavior, high level, and front ordering on
@@ -54,7 +66,11 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
                     // SAFETY: valid NSWindow pointer for the live window; called
                     // on the main thread as AppKit requires.
                     let ns: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-                    ns.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
+                    ns.setCollectionBehavior(
+                        NSWindowCollectionBehavior::CanJoinAllSpaces
+                            | NSWindowCollectionBehavior::FullScreenAuxiliary
+                            | NSWindowCollectionBehavior::Stationary,
+                    );
                     ns.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
                     ns.orderFrontRegardless();
                 }
