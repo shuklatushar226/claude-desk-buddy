@@ -24,3 +24,10 @@ axum = "0.7"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# macOS-only: set the NSWindow collection behavior so the buddy appears on every
+# Space / virtual desktop (and over fullscreen apps), which the high-level
+# always-on-top / visibleOnAllWorkspaces flags don't reliably achieve.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSResponder"] }
