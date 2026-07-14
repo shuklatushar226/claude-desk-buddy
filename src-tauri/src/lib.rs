@@ -12,7 +12,7 @@ use events::StoredEvent;
 use state::AppState;
 
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+use objc2_app_kit::{NSPanel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
 
 /// Make the window appear on every Space / virtual desktop and over fullscreen
 /// apps by setting the native NSWindow collection behavior. The high-level
@@ -27,26 +27,40 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
             return;
         }
     };
-    // SAFETY: ns_window() returns a valid NSWindow pointer while the window is
-    // alive, which it is throughout setup.
-    let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-    // Full mask: canJoinAllSpaces (every Space, incl. other apps' fullscreen),
-    // fullScreenAuxiliary (admit into a fullscreen Space as an accessory), and
-    // stationary (don't get swept during Space transitions).
-    ns_window.setCollectionBehavior(
+    // Reclass the plain NSWindow into an NSPanel. NSPanel subclasses NSWindow,
+    // so every NSWindow method we use keeps working — but the window server now
+    // admits it into other apps' fullscreen Spaces, exactly as it does for the
+    // Spotlight / Raycast field (which are non-activating panels). A plain
+    // NSWindow is refused entry to another app's fullscreen no matter the flags.
+    // SAFETY: valid live NSWindow pointer; reclassed once, on the main thread.
+    let obj: &objc2::runtime::AnyObject = unsafe { &*ptr.cast::<objc2::runtime::AnyObject>() };
+    let Some(panel_cls) = objc2::runtime::AnyClass::get(c"NSPanel") else {
+        eprintln!("[buddy] NSPanel class not found");
+        return;
+    };
+    unsafe { objc2::runtime::AnyObject::set_class(obj, panel_cls) };
+
+    let panel: &NSPanel = unsafe { &*ptr.cast::<NSPanel>() };
+    // Non-activating floating panel: floats above without stealing focus; the
+    // activity card can still take clicks (becomesKeyOnlyIfNeeded).
+    panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+    panel.setFloatingPanel(true);
+    panel.setBecomesKeyOnlyIfNeeded(true);
+
+    // Every Space (incl. other apps' fullscreen), above everything, at the front.
+    panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary,
     );
-    // Float above normal AND fullscreen app content. The always-on-top level
-    // (~5) sits under a fullscreen app's window; a screensaver-class level
-    // keeps the buddy on top everywhere.
-    ns_window.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
-    ns_window.orderFrontRegardless();
+    panel.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
+    panel.orderFrontRegardless();
+
     eprintln!(
-        "[buddy] visibility set: collectionBehavior=0x{:x} level={}",
-        ns_window.collectionBehavior().0,
-        ns_window.level()
+        "[buddy] visibility set: class={:?} collectionBehavior=0x{:x} level={}",
+        obj.class().name(),
+        panel.collectionBehavior().0,
+        panel.level()
     );
 }
 

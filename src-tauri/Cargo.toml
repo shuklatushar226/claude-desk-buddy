@@ -30,4 +30,4 @@ serde_json = "1"
 # always-on-top / visibleOnAllWorkspaces flags don't reliably achieve.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSResponder", "NSPanel"] }
