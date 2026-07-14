@@ -14,6 +14,11 @@ await listen("buddy://mood", (e) => {
 
 const win = getCurrentWindow();
 
+// Follow the user across every Space / virtual desktop, not just the one the
+// window was created on. (Overlaying another app's native fullscreen is a
+// separate, harder macOS behavior — see docs.)
+await win.setVisibleOnAllWorkspaces(true);
+
 // Restore saved position
 const saved = await invoke("load_position");
 if (saved) await win.setPosition(new PhysicalPosition(saved[0], saved[1]));
