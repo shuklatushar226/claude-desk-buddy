@@ -30,11 +30,37 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
     // SAFETY: ns_window() returns a valid NSWindow pointer while the window is
     // alive, which it is throughout setup.
     let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-    ns_window.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::FullScreenAuxiliary,
-    );
+    ns_window.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
+    // Float above normal AND fullscreen app content. The always-on-top level
+    // (~5) sits under a fullscreen app's window; a status/screensaver-class
+    // level keeps the buddy on top everywhere.
+    ns_window.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
+    ns_window.orderFrontRegardless();
+}
+
+/// Periodically re-assert all-spaces behavior, high level, and front ordering on
+/// the MAIN thread (cheap, ~1/sec) so the buddy stays on top as other windows
+/// come and go. Note: this keeps it visible across normal Spaces and over app
+/// windows, but macOS will not admit a non-activating window into another app's
+/// native-fullscreen Space via public APIs — that case is a known limitation.
+#[cfg(target_os = "macos")]
+fn spawn_keep_on_top(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app2.get_webview_window("main") {
+                if let Ok(ptr) = w.ns_window() {
+                    // SAFETY: valid NSWindow pointer for the live window; called
+                    // on the main thread as AppKit requires.
+                    let ns: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+                    ns.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
+                    ns.setLevel(objc2_app_kit::NSScreenSaverWindowLevel);
+                    ns.orderFrontRegardless();
+                }
+            }
+        });
+    });
 }
 
 /// A single window can only live on one physical display. To make the buddy
@@ -45,18 +71,6 @@ fn make_visible_everywhere(window: &tauri::WebviewWindow) {
 fn spawn_screen_follow(window: tauri::WebviewWindow) {
     const W: i32 = 160;
     const H: i32 = 160;
-    if let Ok(mons) = window.available_monitors() {
-        for (i, m) in mons.iter().enumerate() {
-            eprintln!(
-                "[buddy] monitor[{}] pos=({},{}) size={}x{}",
-                i,
-                m.position().x,
-                m.position().y,
-                m.size().width,
-                m.size().height
-            );
-        }
-    }
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let Ok(cursor) = window.cursor_position() else {
@@ -81,11 +95,6 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
         let max_y = (target.size().height as i32 - H).max(0);
         let off_x = (win_pos.x - current.position().x).clamp(0, max_x);
         let off_y = (win_pos.y - current.position().y).clamp(0, max_y);
-        eprintln!(
-            "[buddy] follow: cursor on monitor@({},{}), hopping buddy there",
-            target.position().x,
-            target.position().y
-        );
         let _ = window.set_position(tauri::PhysicalPosition::new(
             target.position().x + off_x,
             target.position().y + off_y,
@@ -142,6 +151,9 @@ pub fn run() {
                 make_visible_everywhere(&window);
                 // Follow the active screen across multiple monitors.
                 spawn_screen_follow(window);
+                // Keep re-asserting front on the active space (incl. fullscreen).
+                #[cfg(target_os = "macos")]
+                spawn_keep_on_top(app.handle().clone());
             }
 
             let handle = app.handle().clone();
