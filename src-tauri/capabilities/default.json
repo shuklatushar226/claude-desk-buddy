@@ -8,7 +8,6 @@
     "notification:default",
     "core:window:allow-set-position",
     "core:window:allow-start-dragging",
-    "core:window:allow-set-size",
-    "core:window:allow-set-visible-on-all-workspaces"
+    "core:window:allow-set-size"
   ]
 }
