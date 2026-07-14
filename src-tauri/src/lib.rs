@@ -19,19 +19,78 @@ use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 /// `alwaysOnTop` / `visibleOnAllWorkspaces` flags do not reliably do this on
 /// current macOS, so we set it directly.
 #[cfg(target_os = "macos")]
-fn make_visible_everywhere(app: &tauri::App) {
-    if let Some(window) = app.get_webview_window("main") {
-        if let Ok(ptr) = window.ns_window() {
-            // SAFETY: ns_window() returns a valid NSWindow pointer while the
-            // window is alive, which it is throughout setup.
-            let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
-            ns_window.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::Stationary
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+fn make_visible_everywhere(window: &tauri::WebviewWindow) {
+    let ptr = match window.ns_window() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[buddy] make_visible_everywhere: ns_window() failed: {e}");
+            return;
+        }
+    };
+    // SAFETY: ns_window() returns a valid NSWindow pointer while the window is
+    // alive, which it is throughout setup.
+    let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    ns_window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+}
+
+/// A single window can only live on one physical display. To make the buddy
+/// "follow the active screen" across multiple monitors, poll the cursor's
+/// monitor and hop the window onto it when the user moves to another display,
+/// preserving the buddy's offset within the monitor. All coordinates are
+/// Tauri physical pixels (top-left origin) — no native conversion needed.
+fn spawn_screen_follow(window: tauri::WebviewWindow) {
+    const W: i32 = 160;
+    const H: i32 = 160;
+    if let Ok(mons) = window.available_monitors() {
+        for (i, m) in mons.iter().enumerate() {
+            eprintln!(
+                "[buddy] monitor[{}] pos=({},{}) size={}x{}",
+                i,
+                m.position().x,
+                m.position().y,
+                m.size().width,
+                m.size().height
             );
         }
     }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(cursor) = window.cursor_position() else {
+            continue;
+        };
+        let Ok(Some(target)) = window.monitor_from_point(cursor.x, cursor.y) else {
+            continue;
+        };
+        let Ok(Some(current)) = window.current_monitor() else {
+            continue;
+        };
+        // Already on the monitor the cursor is on — nothing to do.
+        if current.position() == target.position() {
+            continue;
+        }
+        let Ok(win_pos) = window.outer_position() else {
+            continue;
+        };
+        // Keep the same offset within the monitor, clamped so the 160px window
+        // stays fully on-screen on the (possibly differently sized) target.
+        let max_x = (target.size().width as i32 - W).max(0);
+        let max_y = (target.size().height as i32 - H).max(0);
+        let off_x = (win_pos.x - current.position().x).clamp(0, max_x);
+        let off_y = (win_pos.y - current.position().y).clamp(0, max_y);
+        eprintln!(
+            "[buddy] follow: cursor on monitor@({},{}), hopping buddy there",
+            target.position().x,
+            target.position().y
+        );
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            target.position().x + off_x,
+            target.position().y + off_y,
+        ));
+    });
 }
 
 fn now_ms() -> u64 {
@@ -68,11 +127,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            // Run as an accessory (agent) app — no Dock icon, and, crucially,
+            // its window is exempt from Stage Manager's per-app staging, so the
+            // buddy stays visible when you switch apps/stages instead of being
+            // swept away with the previous app's windows.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let shared = Arc::new(AppState::new(now_ms()));
             app.manage(shared.clone());
 
-            #[cfg(target_os = "macos")]
-            make_visible_everywhere(app);
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                make_visible_everywhere(&window);
+                // Follow the active screen across multiple monitors.
+                spawn_screen_follow(window);
+            }
 
             let handle = app.handle().clone();
             let server_state = shared.clone();
