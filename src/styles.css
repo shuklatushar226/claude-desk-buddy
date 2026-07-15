@@ -107,6 +107,17 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 .ring-name { font-size: 9.5px; color: #9aa; max-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ring-disc.charging { filter: drop-shadow(0 0 4px rgba(63,185,80,.5)); }
 
+/* claude usage */
+.usage { display: flex; flex-direction: column; gap: 8px; }
+.stat-tiles { display: flex; gap: 6px; }
+.stat-tile { flex: 1 1 0; background: rgba(255,255,255,.05); border-radius: 8px; padding: 8px 4px; text-align: center; }
+.stat-value { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stat-label { font-size: 8.5px; color: #9aa; text-transform: uppercase; letter-spacing: .04em; margin-top: 2px; }
+.spark { display: flex; align-items: flex-end; gap: 3px; height: 32px; padding: 0 1px; }
+.spark-bar { flex: 1 1 0; background: var(--accent, #d97757); border-radius: 2px 2px 0 0; opacity: .8; min-height: 3px; }
+.spark-bar:last-child { opacity: 1; }
+.usage-caption { color: #9aa; font-size: 10.5px; }
+
 /* activity (folded-in fleet roster) */
 .activity { display: flex; flex-direction: column; }
 .row.hero-row .line { font-weight: 600; }

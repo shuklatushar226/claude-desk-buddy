@@ -156,6 +156,57 @@ async function refreshBattery() {
   batteryEl.replaceChildren(...bats.map(ringEl));
 }
 
+// --- Claude usage (from ~/.claude/stats-cache.json) --------------------------
+function fmtNum(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+  return String(n);
+}
+function prettyModel(id) {
+  if (!id) return "";
+  const m = id.toLowerCase();
+  const fam = ["opus", "sonnet", "haiku", "fable"].find((f) => m.includes(f));
+  if (!fam) return id.split("/").pop().slice(0, 16);
+  const ver = id.match(/(\d+)-(\d+)/)?.[0].replace("-", ".") || id.match(/-(\d+)(?:\b|$)/)?.[1] || "";
+  return `${fam[0].toUpperCase()}${fam.slice(1)} ${ver}`.trim();
+}
+function statTile(value, label) {
+  const t = div("stat-tile");
+  t.appendChild(div("stat-value", fmtNum(value)));
+  t.appendChild(div("stat-label", label));
+  return t;
+}
+function sparkline(vals) {
+  const wrap = div("spark");
+  const list = vals && vals.length ? vals : [0];
+  const max = Math.max(1, ...list);
+  for (const v of list) {
+    const bar = div("spark-bar");
+    bar.style.height = `${Math.max(3, Math.round((v / max) * 100))}%`;
+    wrap.appendChild(bar);
+  }
+  return wrap;
+}
+function renderUsage(u) {
+  const box = div("usage");
+  if (!u || !u.today_date) {
+    box.appendChild(div("row muted", "No Claude usage data yet"));
+    return box;
+  }
+  const tiles = div("stat-tiles");
+  tiles.append(statTile(u.sessions, "sessions"), statTile(u.messages, "messages"), statTile(u.tools, "tool calls"));
+  box.appendChild(tiles);
+  box.appendChild(sparkline(u.spark));
+  const parts = [];
+  if (u.top_model) parts.push(prettyModel(u.top_model));
+  parts.push(`${fmtNum(u.tokens)} tok today`);
+  parts.push(`${fmtNum(u.week_tokens)} · 7d`);
+  if (u.stale) parts.push(`as of ${u.as_of}`);
+  box.appendChild(div("usage-caption", parts.join(" · ")));
+  return box;
+}
+
 // --- activity (fleet roster, folded in from the old card) --------------------
 function lineFor(s) {
   if (s.source !== "claude") return s.activity || "—";
@@ -272,13 +323,17 @@ async function pickCharacter(id) {
 
 // --- the one panel -----------------------------------------------------------
 async function renderPanel() {
-  const [cfg, prog, roster] = await Promise.all([
+  const [cfg, prog, roster, usage] = await Promise.all([
     invoke("get_config"),
     invoke("get_progress"),
     invoke("fleet_roster"),
+    invoke("get_usage"),
   ]);
   panel.replaceChildren();
   panel.appendChild(renderHero(cfg, prog));
+
+  panel.appendChild(sectionHead("Claude Usage"));
+  panel.appendChild(renderUsage(usage));
 
   panel.appendChild(sectionHead("Battery"));
   batteryEl = div("rings");

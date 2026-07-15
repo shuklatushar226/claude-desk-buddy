@@ -7,6 +7,7 @@ mod mood;
 mod redact;
 mod server;
 mod state;
+mod usage;
 mod watchers;
 
 use std::path::PathBuf;
@@ -423,7 +424,8 @@ pub fn run() {
             get_config,
             set_config,
             get_progress,
-            battery::get_batteries
+            battery::get_batteries,
+            usage::get_usage
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
