@@ -54,6 +54,10 @@ pub struct Config {
     /// BYOK AI unlock — a Phase 2 concern; hard-defaulted off here.
     #[serde(default)]
     pub ai_enabled: bool,
+    /// Lifetime count of Claude sessions that ran ≥1 prompt — the leveling game's
+    /// XP. `level = game::level_for(this)`. Only ever increases.
+    #[serde(default)]
+    pub lifetime_prompt_sessions: u64,
     /// Which universal sources may feed the board (identity guard is separate: even
     /// an enabled source is capped in `state::source_cap`).
     #[serde(default = "default_sources")]
@@ -71,6 +75,7 @@ impl Default for Config {
             snooze_until: 0,
             onboarding_completed: false,
             ai_enabled: false,
+            lifetime_prompt_sessions: 0,
             enabled_sources: default_sources(),
         }
     }

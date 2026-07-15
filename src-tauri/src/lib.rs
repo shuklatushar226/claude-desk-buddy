@@ -1,6 +1,7 @@
 mod config;
 mod events;
 mod fleet;
+mod game;
 mod mood;
 mod redact;
 mod server;
@@ -206,6 +207,12 @@ fn fleet_roster(state: tauri::State<'_, Arc<AppState>>) -> Vec<SessionCard> {
     state.roster(now_ms())
 }
 
+/// Current leveling snapshot (level + progress) for the character/level panel.
+#[tauri::command]
+fn get_progress(state: tauri::State<'_, Arc<AppState>>) -> game::Progress {
+    state.progress()
+}
+
 /// The persisted settings (character/name/accent/mute/snooze/enabled sources).
 #[tauri::command]
 fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Config {
@@ -378,16 +385,20 @@ pub fn run() {
             {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::TrayIconBuilder;
+                let character = MenuItem::with_id(app, "character", "Character & Level\u{2026}", true, None::<&str>)?;
                 let mute = MenuItem::with_id(app, "mute", "Mute / unmute notifications", true, None::<&str>)?;
                 let snooze = MenuItem::with_id(app, "snooze", "Snooze notifications 30 min", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&mute, &snooze, &quit])?;
+                let menu = Menu::with_items(app, &[&character, &mute, &snooze, &quit])?;
                 let _tray = TrayIconBuilder::with_id("buddy-tray")
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("claude-desk-buddy")
                     .menu(&menu)
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "quit" => app.exit(0),
+                        "character" => {
+                            let _ = app.emit("buddy://open-panel", ());
+                        }
                         "mute" => {
                             let muted = app.state::<Arc<AppState>>().toggle_mute();
                             eprintln!("[buddy] notifications {}", if muted { "muted" } else { "unmuted" });
@@ -409,7 +420,8 @@ pub fn run() {
             fleet_roster,
             beeline_session,
             get_config,
-            set_config
+            set_config,
+            get_progress
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::events::{Event, RingBuffer, StoredEvent};
 use crate::fleet::{basename, BeckonTarget, EventKind, Fleet, FleetEvent, SessionCard, Severity, TermInfo};
+use crate::game::{self, Progress};
 use crate::mood::Mood;
 use crate::redact::{redact_str, redact_value};
 
@@ -84,6 +85,11 @@ pub struct AppState {
     fleet: Mutex<Fleet>,
     governor: Mutex<Governor>,
     config: Mutex<Config>,
+    /// Session ids already counted toward the level game this run — dedupes so a
+    /// session is XP once no matter how many prompts it sends. In-memory (per run):
+    /// the only miss is a session prompting across an app restart, which is rare and
+    /// harmless for a fun stat.
+    counted: Mutex<HashSet<String>>,
     /// Where `config.json` lives; `None` in unit tests (persistence becomes a no-op).
     config_dir: Option<PathBuf>,
 }
@@ -97,6 +103,7 @@ impl AppState {
             fleet: Mutex::new(Fleet::new()),
             governor: Mutex::new(Governor::new()),
             config: Mutex::new(Config::default()),
+            counted: Mutex::new(HashSet::new()),
             config_dir: None,
         }
     }
@@ -110,6 +117,7 @@ impl AppState {
             fleet: Mutex::new(Fleet::new()),
             governor: Mutex::new(Governor::new()),
             config: Mutex::new(config),
+            counted: Mutex::new(HashSet::new()),
             config_dir: Some(dir),
         }
     }
@@ -118,6 +126,30 @@ impl AppState {
         if let Some(dir) = &self.config_dir {
             cfg.save(dir);
         }
+    }
+
+    /// Count a session toward the level game the first time it submits a prompt.
+    /// Returns the new level iff this increment crossed a level boundary. Called by
+    /// `server::post_event` before `ingest` consumes the event.
+    pub fn record_prompt(&self, event: &Event) -> Option<u32> {
+        if event.r#type != "UserPromptSubmit" {
+            return None;
+        }
+        // First prompt for this session id only.
+        if !self.counted.lock().unwrap().insert(session_key(event)) {
+            return None;
+        }
+        let mut cfg = self.config.lock().unwrap();
+        let before = cfg.lifetime_prompt_sessions;
+        cfg.lifetime_prompt_sessions = before.saturating_add(1);
+        let after = cfg.lifetime_prompt_sessions;
+        self.persist_config(&cfg);
+        game::level_up(before, after)
+    }
+
+    /// Current leveling snapshot for the picker/progress panel.
+    pub fn progress(&self) -> Progress {
+        Progress::for_sessions(self.config.lock().unwrap().lifetime_prompt_sessions)
     }
 
     /// The one hot path: classify the event, redact it, update the fleet, and
@@ -682,5 +714,36 @@ mod tests {
         s.toggle_mute();
         assert!(s.config_snapshot().muted);
         assert!(!s.governor_should_notify("x:beckon", 1_000));
+    }
+
+    #[test]
+    fn record_prompt_counts_first_per_session_and_dedupes() {
+        let s = AppState::new();
+        let up = |sid: &str| ev("UserPromptSubmit", serde_json::json!({"session_id": sid, "prompt": "hi"}));
+        assert_eq!(s.record_prompt(&up("s1")), None); // count 1 → still level 1
+        assert_eq!(s.progress().sessions, 1);
+        // Same session again does not re-count.
+        assert_eq!(s.record_prompt(&up("s1")), None);
+        assert_eq!(s.progress().sessions, 1);
+        // A distinct session counts.
+        s.record_prompt(&up("s2"));
+        assert_eq!(s.progress().sessions, 2);
+        // Non-prompt events never count.
+        s.record_prompt(&ev("PreToolUse", serde_json::json!({"session_id": "s3"})));
+        assert_eq!(s.progress().sessions, 2);
+    }
+
+    #[test]
+    fn record_prompt_reports_level_up_on_boundary() {
+        let s = AppState::new();
+        for i in 0..9 {
+            let e = ev("UserPromptSubmit", serde_json::json!({"session_id": format!("s{i}")}));
+            assert_eq!(s.record_prompt(&e), None); // sessions 1..9 stay level 1
+        }
+        assert_eq!(s.progress().level, 1);
+        // The 10th distinct prompted session crosses into level 2.
+        let tenth = ev("UserPromptSubmit", serde_json::json!({"session_id": "s9"}));
+        assert_eq!(s.record_prompt(&tenth), Some(2));
+        assert_eq!(s.progress().level, 2);
     }
 }

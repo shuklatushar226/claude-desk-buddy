@@ -31,7 +31,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .go { background: #7c6cff; color: #fff; border: 0; border-radius: 6px; padding: 2px 10px; font: 11px inherit; cursor: pointer; }
 .go:hover { background: #9385ff; }
 .census { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.08); color: #888; font-size: 11px; }
-#burst { fill: #d97757; transition: fill .4s ease; transform-origin: 50% 50%; }
+#burst { fill: var(--accent, #d97757); transition: fill .4s ease; transform-origin: 50% 50%; }
 .eye { fill: #1a1a1a; }
 
 /* Idle: gentle bob */
@@ -56,3 +56,43 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.08); } }
 @keyframes hop { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-14px) rotate(20deg); } 100% { transform: translateY(0) rotate(0); } }
 @keyframes beckon { 0%,100% { transform: rotate(-9deg) translateX(-2px); } 50% { transform: rotate(9deg) translateX(2px); } }
+
+/* --- Character & Level panel --- */
+#panel {
+  position: fixed; inset: 8px; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 8px;
+  background: rgba(28,28,30,.94); color: #eee; border-radius: 12px;
+  padding: 12px; font: 12px -apple-system, system-ui, sans-serif;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35); backdrop-filter: blur(8px);
+}
+#panel[hidden] { display: none; }
+.panel-head { display: flex; align-items: center; gap: 8px; }
+.level-badge { background: var(--accent, #d97757); color: #fff; font-weight: 600; font-size: 11px; padding: 2px 8px; border-radius: 999px; }
+.panel-title { font-weight: 600; }
+.pbar { height: 8px; background: rgba(255,255,255,.1); border-radius: 999px; overflow: hidden; }
+.pbar-fill { height: 100%; background: var(--accent, #d97757); border-radius: 999px; transition: width .4s ease; }
+.pbar-label { color: #9aa; font-size: 11px; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+.cell { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 2px; background: rgba(255,255,255,.05); border: 1px solid transparent; border-radius: 8px; cursor: pointer; color: #ccc; }
+.cell:hover:not(.locked) { background: rgba(255,255,255,.1); }
+.cell.current { border-color: var(--accent, #d97757); background: rgba(255,255,255,.12); }
+.cell.locked { cursor: default; opacity: .38; }
+.cell svg { width: 34px; height: 34px; }
+.cell-name { font-size: 9px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* --- Level-up feedback --- */
+#levelup {
+  position: fixed; left: 8px; right: 8px; top: 8px; z-index: 10;
+  background: var(--accent, #d97757); color: #fff; text-align: center;
+  padding: 8px 10px; border-radius: 10px; font: 600 12px -apple-system, system-ui, sans-serif;
+  box-shadow: 0 6px 18px rgba(0,0,0,.4); animation: banner .3s ease;
+}
+#levelup[hidden] { display: none; }
+@keyframes banner { from { transform: translateY(-8px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+body.levelup #spark { animation: levelpop 1.2s ease; }
+@keyframes levelpop {
+  0% { transform: scale(1); }
+  25% { transform: scale(1.35) rotate(-12deg); }
+  55% { transform: scale(1.12) rotate(12deg); }
+  100% { transform: scale(1) rotate(0); }
+}

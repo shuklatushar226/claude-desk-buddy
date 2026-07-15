@@ -1,18 +1,32 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-import { buildSpark } from "./spark.js";
+import { buildCharacter, characterPreview, CHARACTERS } from "./characters.js";
 
 const stage = document.getElementById("stage");
-stage.replaceChildren(buildSpark());
+const win = getCurrentWindow();
 
 document.body.dataset.mood = "idle";
+
+// Mount the character the user has selected (level-gated in the picker), and tint
+// the neutral state with their accent. Falls back to Spark if config is unavailable.
+let currentCharacter = "spark";
+let cfg0 = {};
+try {
+  cfg0 = await invoke("get_config");
+} catch {}
+document.documentElement.style.setProperty("--accent", cfg0.accent || "#d97757");
+currentCharacter = cfg0.character_id in CHARACTERS ? cfg0.character_id : "spark";
+stage.replaceChildren(buildCharacter(currentCharacter));
+
+function mountCharacter(id) {
+  currentCharacter = id in CHARACTERS ? id : "spark";
+  stage.replaceChildren(buildCharacter(currentCharacter));
+}
 
 await listen("buddy://mood", (e) => {
   document.body.dataset.mood = e.payload;
 });
-
-const win = getCurrentWindow();
 
 // Persist on move
 await win.onMoved(({ payload }) => {
@@ -20,7 +34,10 @@ await win.onMoved(({ payload }) => {
 });
 
 const card = document.getElementById("card");
+const panel = document.getElementById("panel");
+const levelupEl = document.getElementById("levelup");
 let cardOpen = false;
+let panelOpen = false;
 const MOOD = () => document.body.dataset.mood;
 
 const ROW_CAP = 6;
@@ -49,8 +66,7 @@ function lineFor(s) {
 // Build the card from the worst-first fleet roster (safe DOM, no innerHTML).
 function renderCard(roster) {
   card.replaceChildren();
-  // Idle Claude sessions collapse into the census (no row). Board-only channels
-  // (git/battery) are also "info" but belong to another source — keep those.
+  // Idle Claude sessions collapse into the census; board-only channels stay.
   const rows = roster.filter((s) => !(s.source === "claude" && s.status === "info"));
   if (!roster.length) {
     const r = document.createElement("div");
@@ -72,7 +88,6 @@ function renderCard(roster) {
     const dot = document.createElement("span");
     dot.className = `dot ${s.status}`;
     row.appendChild(dot);
-    // Tag non-Claude rows with a small source badge (git/battery/…).
     if (s.source && s.source !== "claude") {
       const badge = document.createElement("span");
       badge.className = `badge ${s.source}`;
@@ -87,7 +102,6 @@ function renderCard(roster) {
     line.className = "line";
     line.textContent = lineFor(s);
     row.appendChild(line);
-    // Active (working) rows omit an age; everything else shows how long it's waited.
     if (s.status !== "active") {
       const age = document.createElement("span");
       age.className = "age";
@@ -109,8 +123,7 @@ function renderCard(roster) {
       card.appendChild(qrow);
     }
   });
-  // Census counts the Claude fleet (idle sessions live here, not as rows); the
-  // repo count is drawn from Claude sessions, not the git/battery channels.
+  // Census from the FULL roster (Claude fleet only; channels are their own rows).
   let working = 0, done = 0, idle = 0;
   const repos = new Set();
   for (const s of roster) {
@@ -141,7 +154,6 @@ async function onSparkClick() {
   renderCard(await invoke("fleet_roster"));
   await win.setSize(new LogicalSize(300, 260));
   card.hidden = false;
-  // Tick ages / dim decayed rows while open, even with no new event.
   ageTimer = setInterval(async () => {
     if (cardOpen) renderCard(await invoke("fleet_roster"));
   }, 3000);
@@ -155,11 +167,8 @@ async function closeCard() {
   await win.setSize(new LogicalSize(160, 160));
 }
 
-// A click on a beckoning spark beelines you to the blocked terminal (and
-// acknowledges it); otherwise it opens the activity card.
+// A click on a beckoning pet beelines to the blocked terminal; otherwise the card.
 async function handleSparkClick() {
-  // If exactly one agent is beckoning, one click jumps straight to it; if
-  // several are, open the roster so you can choose which to handle.
   if (MOOD() === "beckon") {
     const roster = await invoke("fleet_roster");
     const beckons = roster.filter((s) => s.status === "beckon").length;
@@ -171,8 +180,106 @@ async function handleSparkClick() {
   onSparkClick();
 }
 
-// Live-refresh the roster when events arrive while the card is open, debounced
-// so a burst of hook events doesn't thrash the render.
+// --- Character & Level panel (double-click the pet, or the tray item) ---------
+async function openPanel() {
+  if (cardOpen) await closeCard();
+  panelOpen = true;
+  await renderPanel();
+  await win.setSize(new LogicalSize(320, 360));
+  panel.hidden = false;
+}
+
+async function closePanel() {
+  panelOpen = false;
+  panel.hidden = true;
+  await win.setSize(new LogicalSize(160, 160));
+}
+
+async function renderPanel() {
+  const [cfg, prog] = await Promise.all([invoke("get_config"), invoke("get_progress")]);
+  const accent = cfg.accent || "#d97757";
+  currentCharacter = cfg.character_id in CHARACTERS ? cfg.character_id : "spark";
+  panel.replaceChildren();
+
+  const head = document.createElement("div");
+  head.className = "panel-head";
+  const badge = document.createElement("span");
+  badge.className = "level-badge";
+  badge.textContent = `Lv ${prog.level}`;
+  const title = document.createElement("span");
+  title.className = "panel-title";
+  title.textContent = CHARACTERS[currentCharacter]?.name || "Spark";
+  head.append(badge, title);
+  panel.appendChild(head);
+
+  const bar = document.createElement("div");
+  bar.className = "pbar";
+  const fill = document.createElement("div");
+  fill.className = "pbar-fill";
+  const pct = prog.maxed ? 100 : prog.span ? Math.round((prog.into_level / prog.span) * 100) : 0;
+  fill.style.width = `${pct}%`;
+  bar.appendChild(fill);
+  panel.appendChild(bar);
+
+  const plabel = document.createElement("div");
+  plabel.className = "pbar-label";
+  plabel.textContent = prog.maxed
+    ? `Level ${prog.level} · MAX`
+    : `Level ${prog.level} · ${prog.to_next} session${prog.to_next === 1 ? "" : "s"} to Level ${prog.level + 1}`;
+  panel.appendChild(plabel);
+
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  for (const [id, c] of Object.entries(CHARACTERS)) {
+    const unlocked = prog.level >= c.unlockLevel;
+    const cell = document.createElement("button");
+    cell.className = "cell";
+    if (!unlocked) cell.classList.add("locked");
+    if (id === currentCharacter) cell.classList.add("current");
+    cell.disabled = !unlocked;
+    cell.appendChild(characterPreview(id, accent));
+    const label = document.createElement("span");
+    label.className = "cell-name";
+    label.textContent = unlocked ? c.name : `Lv ${c.unlockLevel}`;
+    cell.appendChild(label);
+    if (unlocked) {
+      cell.addEventListener("click", (e) => {
+        e.stopPropagation();
+        pickCharacter(id);
+      });
+    }
+    grid.appendChild(cell);
+  }
+  panel.appendChild(grid);
+}
+
+async function pickCharacter(id) {
+  // Read-modify-write so we don't clobber mute/snooze/other settings.
+  const cfg = await invoke("get_config");
+  cfg.character_id = id;
+  cfg.pet_name = CHARACTERS[id]?.name || cfg.pet_name;
+  await invoke("set_config", { config: cfg });
+  mountCharacter(id);
+  await renderPanel();
+}
+
+let levelupTimer = null;
+function showLevelUp(level) {
+  if (panelOpen) renderPanel();
+  document.body.classList.add("levelup");
+  setTimeout(() => document.body.classList.remove("levelup"), 1500);
+  // Derive any newly-unlocked character from the registry (backend is art-agnostic).
+  const unlocked = Object.values(CHARACTERS).find((c) => c.unlockLevel === level);
+  levelupEl.textContent = unlocked ? `Level ${level} — unlocked ${unlocked.name}!` : `Level ${level}!`;
+  levelupEl.hidden = false;
+  clearTimeout(levelupTimer);
+  levelupTimer = setTimeout(() => { levelupEl.hidden = true; }, 4000);
+}
+
+await listen("buddy://levelup", (e) => showLevelUp(e.payload));
+await listen("buddy://open-panel", () => (panelOpen ? closePanel() : openPanel()));
+
+// Live-refresh the roster when events arrive while the card is open, debounced.
 await listen("buddy://event", () => {
   if (!cardOpen) return;
   clearTimeout(refreshTimer);
@@ -181,29 +288,30 @@ await listen("buddy://event", () => {
   }, 200);
 });
 
-// Click-away: clicking outside the card (and not on the spark) closes it.
+// Click-away: clicking outside the card / panel (and not on the pet) closes it.
 document.addEventListener("mousedown", (e) => {
-  if (cardOpen && !card.contains(e.target) && !spark.contains(e.target)) closeCard();
+  if (cardOpen && !card.contains(e.target) && !stage.contains(e.target)) closeCard();
+  if (panelOpen && !panel.contains(e.target) && !stage.contains(e.target)) closePanel();
 });
 
-// Drag vs click: a movement past a small threshold while pressed starts an OS
-// window drag; a press with no such movement is treated as a click.
+// Drag vs click on the pet. Interaction is bound to #stage (not the character node)
+// so it survives character swaps. Single-click = card; double-click = the
+// character/level panel (single deferred so a double can pre-empt it); drag = move.
 let pressed = false;
 let dragged = false;
 let startX = 0;
 let startY = 0;
-const DRAG_THRESHOLD = 4; // px
-const spark = document.getElementById("spark");
+let clickTimer = null;
+let lastUp = 0;
+const DRAG_THRESHOLD = 4;
 
-spark.addEventListener("mousedown", (e) => {
+stage.addEventListener("mousedown", (e) => {
   pressed = true;
   dragged = false;
   startX = e.clientX;
   startY = e.clientY;
 });
 
-// Listen on window (not the small spark element) so fast drags that leave the
-// spark bounds are still detected.
 window.addEventListener("mousemove", (e) => {
   if (!pressed || dragged) return;
   if (
@@ -216,6 +324,21 @@ window.addEventListener("mousemove", (e) => {
 });
 
 window.addEventListener("mouseup", () => {
-  if (pressed && !dragged) handleSparkClick();
+  if (pressed && !dragged) {
+    const now = Date.now();
+    if (now - lastUp < 250) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+      lastUp = 0;
+      panelOpen ? closePanel() : openPanel();
+    } else {
+      lastUp = now;
+      clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => {
+        clickTimer = null;
+        handleSparkClick();
+      }, 250);
+    }
+  }
   pressed = false;
 });
