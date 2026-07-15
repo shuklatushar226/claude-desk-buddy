@@ -120,6 +120,10 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(w) = app2.get_webview_window("main") {
+                // Don't re-assert front on a hidden pet — that would un-hide it.
+                if !w.is_visible().unwrap_or(false) {
+                    return;
+                }
                 if let Ok(ptr) = w.ns_window() {
                     // SAFETY: valid NSWindow pointer for the live window; called
                     // on the main thread as AppKit requires.
@@ -147,6 +151,10 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
     const H: i32 = 160;
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        // Skip while the pet is hidden — nothing to follow.
+        if !window.is_visible().unwrap_or(false) {
+            continue;
+        }
         let Ok(cursor) = window.cursor_position() else {
             continue;
         };
@@ -347,9 +355,13 @@ pub fn run() {
                 // so it appears where they are (current Space / monitor / over a
                 // fullscreen app) instead of flashing onto the primary display.
                 place_on_current_screen(&window);
-                let _ = window.show();
-                #[cfg(target_os = "macos")]
-                order_front(&window);
+                // Honor a persisted "hidden" state: keep the app (server/hooks/tray)
+                // running but leave the pet off-screen until the user shows it.
+                if !shared.is_pet_hidden() {
+                    let _ = window.show();
+                    #[cfg(target_os = "macos")]
+                    order_front(&window);
+                }
                 // Follow the active screen across multiple monitors afterward.
                 spawn_screen_follow(window);
                 // Keep re-asserting front on the active space (incl. fullscreen).
@@ -388,10 +400,11 @@ pub fn run() {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::TrayIconBuilder;
                 let character = MenuItem::with_id(app, "character", "Character & Level\u{2026}", true, None::<&str>)?;
+                let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Hide / show pet", true, None::<&str>)?;
                 let mute = MenuItem::with_id(app, "mute", "Mute / unmute notifications", true, None::<&str>)?;
                 let snooze = MenuItem::with_id(app, "snooze", "Snooze notifications 30 min", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&character, &mute, &snooze, &quit])?;
+                let menu = Menu::with_items(app, &[&character, &toggle_pet, &mute, &snooze, &quit])?;
                 let _tray = TrayIconBuilder::with_id("buddy-tray")
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("claude-desk-buddy")
@@ -400,6 +413,22 @@ pub fn run() {
                         "quit" => app.exit(0),
                         "character" => {
                             let _ = app.emit("buddy://open-panel", ());
+                        }
+                        // Hide the pet off-screen while keeping the app (server / hooks
+                        // / tray) running; toggling shows it again on the current Space.
+                        "toggle_pet" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let hide = w.is_visible().unwrap_or(true);
+                                if hide {
+                                    let _ = w.hide();
+                                } else {
+                                    place_on_current_screen(&w);
+                                    let _ = w.show();
+                                    #[cfg(target_os = "macos")]
+                                    order_front(&w);
+                                }
+                                app.state::<Arc<AppState>>().set_pet_hidden(hide);
+                            }
                         }
                         "mute" => {
                             let muted = app.state::<Arc<AppState>>().toggle_mute();

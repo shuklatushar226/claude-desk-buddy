@@ -51,6 +51,9 @@ pub struct Config {
     pub snooze_until: u64,
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Pet window hidden off-screen (app keeps running). Persisted so it survives relaunch.
+    #[serde(default)]
+    pub pet_hidden: bool,
     /// BYOK AI unlock — a Phase 2 concern; hard-defaulted off here.
     #[serde(default)]
     pub ai_enabled: bool,
@@ -74,6 +77,7 @@ impl Default for Config {
             muted: false,
             snooze_until: 0,
             onboarding_completed: false,
+            pet_hidden: false,
             ai_enabled: false,
             lifetime_prompt_sessions: 0,
             enabled_sources: default_sources(),

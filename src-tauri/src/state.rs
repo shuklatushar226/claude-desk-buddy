@@ -298,6 +298,17 @@ impl AppState {
         self.config.lock().unwrap().clone()
     }
 
+    pub fn is_pet_hidden(&self) -> bool {
+        self.config.lock().unwrap().pet_hidden
+    }
+
+    /// Persist whether the pet is hidden, so it survives relaunch.
+    pub fn set_pet_hidden(&self, hidden: bool) {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.pet_hidden = hidden;
+        self.persist_config(&cfg);
+    }
+
     pub fn set_config(&self, new: Config) {
         let mut cfg = self.config.lock().unwrap();
         *cfg = new;
