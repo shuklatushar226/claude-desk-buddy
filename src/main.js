@@ -46,6 +46,8 @@ function lineFor(s) {
 // Build the card from the worst-first fleet roster (safe DOM, no innerHTML).
 function renderCard(roster) {
   card.replaceChildren();
+  // Idle sessions never get a row — they collapse into the census only.
+  const rows = roster.filter((s) => s.status !== "idle");
   if (!roster.length) {
     const r = document.createElement("div");
     r.className = "row muted";
@@ -53,7 +55,13 @@ function renderCard(roster) {
     card.appendChild(r);
     return;
   }
-  const shown = roster.slice(0, ROW_CAP);
+  const shown = rows.slice(0, ROW_CAP);
+  if (!shown.length) {
+    const r = document.createElement("div");
+    r.className = "row muted";
+    r.textContent = "All quiet";
+    card.appendChild(r);
+  }
   shown.forEach((s, i) => {
     const row = document.createElement("div");
     row.className = i === 0 ? "row hero" : "row";
@@ -89,20 +97,22 @@ function renderCard(roster) {
       card.appendChild(qrow);
     }
   });
-  // Census from the FULL roster (not just the shown rows).
-  let working = 0, done = 0;
+  // Census from the FULL roster (idle sessions live here, not as rows).
+  let working = 0, done = 0, idle = 0;
   const repos = new Set();
   for (const s of roster) {
     if (s.status === "working") working++;
     else if (s.status === "done") done++;
+    else if (s.status === "idle") idle++;
     if (s.repo) repos.add(s.repo);
   }
-  const moreWaiting = roster
+  const moreWaiting = rows
     .slice(ROW_CAP)
     .filter((s) => s.status === "beckon" || s.status === "failed").length;
   const parts = [];
   if (moreWaiting) parts.push(`+${moreWaiting} more waiting`);
   if (working) parts.push(`${working} working`);
+  if (idle) parts.push(`${idle} idle`);
   if (done) parts.push(`${done} done`);
   parts.push(`${repos.size} repo${repos.size === 1 ? "" : "s"}`);
   const census = document.createElement("div");
