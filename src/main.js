@@ -6,6 +6,7 @@ import { buildCharacter, characterPreview, CHARACTERS } from "./characters.js";
 const stage = document.getElementById("stage");
 const panel = document.getElementById("panel");
 const levelupEl = document.getElementById("levelup");
+const bubble = document.getElementById("bubble");
 const win = getCurrentWindow();
 
 document.body.dataset.mood = "idle";
@@ -207,6 +208,51 @@ function renderUsage(u) {
   return box;
 }
 
+// --- daily recap (dev journal) -----------------------------------------------
+function renderRecap(r) {
+  const box = div("recap");
+  if (!r || !r.summary) return box;
+  box.appendChild(div("recap-summary", r.summary));
+  const bits = [];
+  if (r.commits) bits.push(`${r.commits} commit${r.commits === 1 ? "" : "s"} today`);
+  if (r.repos && r.repos.length) bits.push(r.repos.slice(0, 4).join(", "));
+  if (bits.length) box.appendChild(div("recap-repos", bits.join(" · ")));
+  const btn = document.createElement("button");
+  btn.className = "copybtn";
+  btn.textContent = "Copy for standup";
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    copyRecap(r, btn);
+  });
+  box.appendChild(btn);
+  return box;
+}
+function recapMarkdown(r) {
+  const lines = [`**Today**${r.date ? ` (${r.date})` : ""}`, r.summary];
+  lines.push(`- ${r.sessions} sessions · ${r.messages} messages · ${r.tools} tool calls`);
+  if (r.commits) lines.push(`- ${r.commits} commits across ${r.repos.join(", ")}`);
+  if (r.flow_min >= 15) lines.push(`- longest flow: ${r.flow_min} min`);
+  return lines.join("\n");
+}
+async function copyRecap(r, btn) {
+  const md = recapMarkdown(r);
+  try {
+    await navigator.clipboard.writeText(md);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = md;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+    } catch {}
+    ta.remove();
+  }
+  const old = btn.textContent;
+  btn.textContent = "Copied ✓";
+  setTimeout(() => (btn.textContent = old), 1500);
+}
+
 // --- activity (fleet roster, folded in from the old card) --------------------
 function lineFor(s) {
   if (s.source !== "claude") return s.activity || "—";
@@ -323,16 +369,18 @@ async function pickCharacter(id) {
 
 // --- the one panel -----------------------------------------------------------
 async function renderPanel() {
-  const [cfg, prog, roster, usage] = await Promise.all([
+  const [cfg, prog, roster, usage, recap] = await Promise.all([
     invoke("get_config"),
     invoke("get_progress"),
     invoke("fleet_roster"),
     invoke("get_usage"),
+    invoke("get_recap"),
   ]);
   panel.replaceChildren();
   panel.appendChild(renderHero(cfg, prog));
 
-  panel.appendChild(sectionHead("Claude Usage"));
+  panel.appendChild(sectionHead("Today"));
+  panel.appendChild(renderRecap(recap));
   panel.appendChild(renderUsage(usage));
 
   panel.appendChild(sectionHead("Battery"));
@@ -392,6 +440,50 @@ function showLevelUp(level) {
   clearTimeout(levelupTimer);
   levelupTimer = setTimeout(() => (levelupEl.hidden = true), 4000);
 }
+
+// --- speech bubbles (the pet talks) ------------------------------------------
+// Backend emits buddy://say { kind, repo, count, mins }; the wording lives here so
+// it's tunable without a recompile. Pick a phrase at random per kind.
+const POOLS = {
+  beckon: ["👀 {repo} needs you", "{repo}'s waiting on you 🙋", "yo — {repo} wants a word"],
+  failure: ["💥 {repo} broke", "oof, {repo} failed", "{repo} hit a wall 🧱"],
+  done: ["✅ {repo} done", "{repo} wrapped 🎀", "nice — {repo} finished"],
+  fleet: ["🔥 {count} agents cooking", "{count} sessions at once 🤹", "busy — {count} running"],
+  flow: ["🔥 {mins}-min flow, you're cooking", "{mins} min locked in 🎯", "deep in it — {mins} min"],
+  morning: ["☀️ back at it!", "morning! ready when you are ☕", "let's go 🌅"],
+  recap: ["📓 today's recap is ready", "want your day in review? 📓", "wrapped up? peek at today 📓"],
+};
+let bubbleTimer = null;
+function phraseFor(p) {
+  const pool = POOLS[p.kind];
+  if (!pool) return "";
+  return pool[Math.floor(Math.random() * pool.length)]
+    .replaceAll("{repo}", p.repo || "a repo")
+    .replaceAll("{count}", p.count)
+    .replaceAll("{mins}", p.mins);
+}
+function say(p) {
+  if (panelOpen) return; // don't cover an open panel
+  const text = phraseFor(p);
+  if (!text) return;
+  bubble.textContent = text;
+  bubble.hidden = false;
+  bubble.classList.remove("pop");
+  void bubble.offsetWidth; // restart the pop animation
+  bubble.classList.add("pop");
+  // A recap bubble is a one-tap shortcut into the panel.
+  bubble.onclick = p.kind === "recap" ? () => { hideBubble(); openPanel(); } : null;
+  bubble.style.cursor = p.kind === "recap" ? "pointer" : "default";
+  win.setSize(new LogicalSize(300, 160));
+  clearTimeout(bubbleTimer);
+  bubbleTimer = setTimeout(hideBubble, 4500);
+}
+function hideBubble() {
+  bubble.hidden = true;
+  bubble.onclick = null;
+  if (!panelOpen) win.setSize(new LogicalSize(160, 160));
+}
+await listen("buddy://say", (e) => say(e.payload));
 
 await listen("buddy://levelup", (e) => showLevelUp(e.payload));
 await listen("buddy://open-panel", () => (panelOpen ? closePanel() : openPanel()));

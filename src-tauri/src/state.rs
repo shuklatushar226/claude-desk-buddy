@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::Config;
@@ -80,10 +81,91 @@ fn source_cap(source: &str) -> Severity {
     }
 }
 
+// ---- reactions (the pet talks) ----------------------------------------------
+
+/// A structured cue the backend emits (buddy://say); the frontend picks the wording
+/// from per-kind phrase pools so copy is tunable without a recompile.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Reaction {
+    pub kind: String,
+    pub repo: String,
+    pub count: u32,
+    pub mins: u32,
+}
+
+/// Rate-limits bubbles so the pet delights instead of nags.
+struct ReactionGovernor {
+    last_ms: u64,
+    last_kind: String,
+}
+
+impl ReactionGovernor {
+    fn new() -> Self {
+        Self { last_ms: 0, last_kind: String::new() }
+    }
+    /// High-priority cues (beckon/failure/recap) may pre-empt the ambient cooldown;
+    /// the same cue never repeats within a minute; a small floor prevents double-fire.
+    fn allow(&mut self, kind: &str, now: u64) -> bool {
+        const COOLDOWN_MS: u64 = 28_000;
+        const FLOOR_MS: u64 = 4_000;
+        const SAME_MS: u64 = 60_000;
+        let high = matches!(kind, "beckon" | "failure" | "recap");
+        if self.last_ms != 0 {
+            let since = now.saturating_sub(self.last_ms);
+            if since < FLOOR_MS {
+                return false;
+            }
+            if self.last_kind == kind && since < SAME_MS {
+                return false;
+            }
+            if !high && since < COOLDOWN_MS {
+                return false;
+            }
+        }
+        self.last_ms = now;
+        self.last_kind = kind.to_string();
+        true
+    }
+}
+
+const FLOW_GAP_MS: u64 = 12 * 60_000;
+const FLOW_MILESTONES: [u32; 3] = [30, 60, 90];
+
+/// Per-day activity pulse: powers flow reactions ("90-min flow"), the morning cue,
+/// the evening recap prompt, and the recap's "longest flow". Days are UTC-day numbers
+/// (now_ms / 86_400_000) — good enough for a fun daily reset.
+struct Pulse {
+    day: u64,
+    last_event_ms: u64,
+    flow_start_ms: u64,
+    longest_flow_ms: u64,
+    milestones: u8,
+    events_today: u32,
+    recap_offered: bool,
+    started: bool,
+}
+
+impl Pulse {
+    fn new(day: u64) -> Self {
+        Self {
+            day,
+            last_event_ms: 0,
+            flow_start_ms: 0,
+            longest_flow_ms: 0,
+            milestones: 0,
+            events_today: 0,
+            recap_offered: false,
+            started: false,
+        }
+    }
+}
+
 pub struct AppState {
     pub buffer: Mutex<RingBuffer>,
     fleet: Mutex<Fleet>,
     governor: Mutex<Governor>,
+    reactions: Mutex<ReactionGovernor>,
+    pulse: Mutex<Pulse>,
     config: Mutex<Config>,
     /// Session ids already counted toward the level game this run — dedupes so a
     /// session is XP once no matter how many prompts it sends. In-memory (per run):
@@ -102,6 +184,8 @@ impl AppState {
             buffer: Mutex::new(RingBuffer::new(50)),
             fleet: Mutex::new(Fleet::new()),
             governor: Mutex::new(Governor::new()),
+            reactions: Mutex::new(ReactionGovernor::new()),
+            pulse: Mutex::new(Pulse::new(0)),
             config: Mutex::new(Config::default()),
             counted: Mutex::new(HashSet::new()),
             config_dir: None,
@@ -116,6 +200,8 @@ impl AppState {
             buffer: Mutex::new(RingBuffer::new(50)),
             fleet: Mutex::new(Fleet::new()),
             governor: Mutex::new(Governor::new()),
+            reactions: Mutex::new(ReactionGovernor::new()),
+            pulse: Mutex::new(Pulse::new(0)),
             config: Mutex::new(config),
             counted: Mutex::new(HashSet::new()),
             config_dir: Some(dir),
@@ -150,6 +236,120 @@ impl AppState {
     /// Current leveling snapshot for the picker/progress panel.
     pub fn progress(&self) -> Progress {
         Progress::for_sessions(self.config.lock().unwrap().lifetime_prompt_sessions)
+    }
+
+    pub fn pet_talks(&self) -> bool {
+        self.config.lock().unwrap().pet_talks
+    }
+
+    /// Returns the new pet_talks state, persisted.
+    pub fn toggle_pet_talks(&self) -> bool {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.pet_talks = !cfg.pet_talks;
+        self.persist_config(&cfg);
+        cfg.pet_talks
+    }
+
+    /// Longest continuous flow (minutes) today — for the recap.
+    pub fn longest_flow_min(&self) -> u32 {
+        (self.pulse.lock().unwrap().longest_flow_ms / 60_000) as u32
+    }
+
+    /// Record activity at `now`, advancing the flow tracker. Returns the flow
+    /// milestones just crossed and whether this is the first activity of a new day.
+    fn note_activity(&self, now: u64) -> (Vec<u32>, bool) {
+        let mut p = self.pulse.lock().unwrap();
+        let day = now / 86_400_000;
+        let mut morning = false;
+        if p.day != day {
+            let had_prior_day = p.started;
+            *p = Pulse::new(day);
+            morning = had_prior_day;
+        }
+        // A gap longer than FLOW_GAP_MS starts a fresh flow.
+        if !p.started || now.saturating_sub(p.last_event_ms) > FLOW_GAP_MS {
+            p.flow_start_ms = now;
+            p.milestones = 0;
+        }
+        p.started = true;
+        p.last_event_ms = now;
+        p.events_today = p.events_today.saturating_add(1);
+        let flow_len = now.saturating_sub(p.flow_start_ms);
+        p.longest_flow_ms = p.longest_flow_ms.max(flow_len);
+        let mut crossed = Vec::new();
+        for (i, &m) in FLOW_MILESTONES.iter().enumerate() {
+            let bit = 1u8 << i;
+            if flow_len >= (m as u64) * 60_000 && p.milestones & bit == 0 {
+                p.milestones |= bit;
+                crossed.push(m);
+            }
+        }
+        (crossed, morning)
+    }
+
+    /// Decide an optional spoken reaction for an incoming event (called from
+    /// `server::post_event` before `ingest` consumes it). Always advances the flow
+    /// tracker; the ReactionGovernor gates how often the pet actually speaks.
+    pub fn react_to_event(&self, event: &Event, now: u64) -> Option<Reaction> {
+        // Still track flow, but stay silent when quieted or hidden off-screen.
+        if !self.pet_talks() || self.is_pet_hidden() {
+            self.note_activity(now);
+            return None;
+        }
+        let (crossed, morning) = self.note_activity(now);
+        let repo = basename(&pstr(&event.payload, "cwd"));
+        let flow = crossed.last().map(|&m| Reaction { kind: "flow".into(), repo: String::new(), count: 0, mins: m });
+        let morning_cue = || Reaction { kind: "morning".into(), repo: String::new(), count: 0, mins: 0 };
+        let candidate = match classify(event) {
+            EventKind::Beckon => Some(Reaction { kind: "beckon".into(), repo, count: 0, mins: 0 }),
+            EventKind::Failure => Some(Reaction { kind: "failure".into(), repo, count: 0, mins: 0 }),
+            EventKind::Done => Some(Reaction { kind: "done".into(), repo, count: 0, mins: 0 }),
+            EventKind::Working => {
+                let n = self.fleet.lock().unwrap().working_count();
+                if morning {
+                    Some(morning_cue())
+                } else if n >= 3 {
+                    Some(Reaction { kind: "fleet".into(), repo: String::new(), count: n as u32, mins: 0 })
+                } else {
+                    flow
+                }
+            }
+            _ => {
+                if morning {
+                    Some(morning_cue())
+                } else {
+                    flow
+                }
+            }
+        };
+        let c = candidate?;
+        if self.reactions.lock().unwrap().allow(&c.kind, now) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// Time-driven reactions (called from the 1s tick loop): once per active day,
+    /// when the fleet has gone quiet, offer the evening recap.
+    pub fn tick_reactions(&self, now: u64) -> Option<Reaction> {
+        if !self.pet_talks() || self.is_pet_hidden() {
+            return None;
+        }
+        let (offer, flow_min) = {
+            let mut p = self.pulse.lock().unwrap();
+            let quiet = p.last_event_ms != 0 && now.saturating_sub(p.last_event_ms) > 5 * 60_000;
+            let active_day = p.events_today >= 20;
+            let offer = quiet && active_day && !p.recap_offered;
+            if offer {
+                p.recap_offered = true;
+            }
+            (offer, (p.longest_flow_ms / 60_000) as u32)
+        };
+        if offer && self.reactions.lock().unwrap().allow("recap", now) {
+            return Some(Reaction { kind: "recap".into(), repo: String::new(), count: 0, mins: flow_min });
+        }
+        None
     }
 
     /// The one hot path: classify the event, redact it, update the fleet, and
@@ -742,6 +942,46 @@ mod tests {
         // Non-prompt events never count.
         s.record_prompt(&ev("PreToolUse", serde_json::json!({"session_id": "s3"})));
         assert_eq!(s.progress().sessions, 2);
+    }
+
+    #[test]
+    fn reaction_governor_cooldown_dedupe_priority() {
+        let mut g = ReactionGovernor::new();
+        assert!(g.allow("beckon", 10_000)); // first ever
+        assert!(!g.allow("beckon", 12_000)); // < 4s floor
+        assert!(!g.allow("beckon", 40_000)); // same kind within 60s
+        assert!(g.allow("failure", 40_000)); // high-priority, different kind, past floor
+        assert!(!g.allow("fleet", 50_000)); // ambient within 28s cooldown
+        assert!(g.allow("fleet", 80_000)); // ambient past cooldown
+    }
+
+    #[test]
+    fn react_beckon_and_pet_talks_toggle() {
+        let s = AppState::new();
+        let e = ev(
+            "Notification",
+            serde_json::json!({"session_id":"s1","cwd":"/home/u/payments-api","notification_type":"permission_prompt","message":"Allow?"}),
+        );
+        let r = s.react_to_event(&e, 100).expect("beckon reaction");
+        assert_eq!(r.kind, "beckon");
+        assert_eq!(r.repo, "payments-api");
+        // Quiet the pet → no reactions.
+        s.toggle_pet_talks();
+        assert!(s.react_to_event(&e, 200).is_none());
+    }
+
+    #[test]
+    fn react_flow_milestone_at_30_min() {
+        let s = AppState::new();
+        let work = || ev("PreToolUse", serde_json::json!({"session_id":"s1","cwd":"/r"}));
+        // Continuous activity (gaps < 12 min) so one flow reaches 30 min.
+        for t in [0u64, 8, 16, 24] {
+            assert!(s.react_to_event(&work(), t * 60_000).is_none());
+        }
+        let r = s.react_to_event(&work(), 30 * 60_000).expect("flow reaction");
+        assert_eq!(r.kind, "flow");
+        assert_eq!(r.mins, 30);
+        assert_eq!(s.longest_flow_min(), 30);
     }
 
     #[test]

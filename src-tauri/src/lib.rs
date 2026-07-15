@@ -4,6 +4,7 @@ mod events;
 mod fleet;
 mod game;
 mod mood;
+mod recap;
 mod redact;
 mod server;
 mod state;
@@ -385,10 +386,15 @@ pub fn run() {
                 let mut last = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    let mood = tick_state.tick(now_ms());
+                    let now = now_ms();
+                    let mood = tick_state.tick(now);
                     if last != Some(mood) {
                         let _ = tick_handle.emit("buddy://mood", mood);
                         last = Some(mood);
+                    }
+                    // Time-driven reactions (e.g. the evening recap prompt).
+                    if let Some(r) = tick_state.tick_reactions(now) {
+                        let _ = tick_handle.emit("buddy://say", &r);
                     }
                 }
             });
@@ -401,10 +407,11 @@ pub fn run() {
                 use tauri::tray::TrayIconBuilder;
                 let character = MenuItem::with_id(app, "character", "Character & Level\u{2026}", true, None::<&str>)?;
                 let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Hide / show pet", true, None::<&str>)?;
+                let quiet = MenuItem::with_id(app, "quiet", "Quiet the pet (toggle bubbles)", true, None::<&str>)?;
                 let mute = MenuItem::with_id(app, "mute", "Mute / unmute notifications", true, None::<&str>)?;
                 let snooze = MenuItem::with_id(app, "snooze", "Snooze notifications 30 min", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&character, &toggle_pet, &mute, &snooze, &quit])?;
+                let menu = Menu::with_items(app, &[&character, &toggle_pet, &quiet, &mute, &snooze, &quit])?;
                 let _tray = TrayIconBuilder::with_id("buddy-tray")
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("claude-desk-buddy")
@@ -430,6 +437,10 @@ pub fn run() {
                                 app.state::<Arc<AppState>>().set_pet_hidden(hide);
                             }
                         }
+                        "quiet" => {
+                            let talks = app.state::<Arc<AppState>>().toggle_pet_talks();
+                            eprintln!("[buddy] pet {}", if talks { "talking" } else { "quiet" });
+                        }
                         "mute" => {
                             let muted = app.state::<Arc<AppState>>().toggle_mute();
                             eprintln!("[buddy] notifications {}", if muted { "muted" } else { "unmuted" });
@@ -454,7 +465,8 @@ pub fn run() {
             set_config,
             get_progress,
             battery::get_batteries,
-            usage::get_usage
+            usage::get_usage,
+            recap::get_recap
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

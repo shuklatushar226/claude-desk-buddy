@@ -26,13 +26,18 @@ fn now_ms() -> u64 {
 
 async fn post_event(State(ctx): State<Ctx>, Json(event): Json<Event>) -> &'static str {
     let now = now_ms();
-    // Count the session toward the level game before `ingest` consumes the event.
+    // Count the session toward the level game, and decide a spoken reaction, before
+    // `ingest` consumes the event.
     let level_up = ctx.state.record_prompt(&event);
+    let reaction = ctx.state.react_to_event(&event, now);
     let (stored, mood, notify) = ctx.state.ingest(event, now);
     let _ = ctx.handle.emit("buddy://event", &stored);
     let _ = ctx.handle.emit("buddy://mood", mood);
     if let Some(level) = level_up {
         let _ = ctx.handle.emit("buddy://levelup", level);
+    }
+    if let Some(r) = reaction {
+        let _ = ctx.handle.emit("buddy://say", &r);
     }
     // The native notification is the only channel that pierces fullscreen —
     // the governor rations it (dedupe / cooldown / mute / snooze).

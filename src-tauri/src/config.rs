@@ -19,6 +19,9 @@ const CONFIG_FILE: &str = "config.json";
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
+fn default_true() -> bool {
+    true
+}
 fn default_character() -> String {
     "spark".into()
 }
@@ -54,6 +57,9 @@ pub struct Config {
     /// Pet window hidden off-screen (app keeps running). Persisted so it survives relaunch.
     #[serde(default)]
     pub pet_hidden: bool,
+    /// Whether the pet emits reaction speech bubbles. Default on.
+    #[serde(default = "default_true")]
+    pub pet_talks: bool,
     /// BYOK AI unlock — a Phase 2 concern; hard-defaulted off here.
     #[serde(default)]
     pub ai_enabled: bool,
@@ -78,6 +84,7 @@ impl Default for Config {
             snooze_until: 0,
             onboarding_completed: false,
             pet_hidden: false,
+            pet_talks: true,
             ai_enabled: false,
             lifetime_prompt_sessions: 0,
             enabled_sources: default_sources(),

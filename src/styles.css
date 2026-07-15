@@ -118,6 +118,13 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 .spark-bar:last-child { opacity: 1; }
 .usage-caption { color: #9aa; font-size: 10.5px; }
 
+/* daily recap */
+.recap { display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }
+.recap-summary { font-size: 12.5px; font-weight: 600; }
+.recap-repos { font-size: 10.5px; color: #9aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copybtn { align-self: flex-start; background: rgba(255,255,255,.08); color: #ddd; border: 1px solid rgba(255,255,255,.12); border-radius: 7px; padding: 5px 10px; font: 11px inherit; cursor: pointer; }
+.copybtn:hover { background: rgba(255,255,255,.14); }
+
 /* activity (folded-in fleet roster) */
 .activity { display: flex; flex-direction: column; }
 .row.hero-row .line { font-weight: 600; }
@@ -140,6 +147,23 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 }
 #levelup[hidden] { display: none; }
 @keyframes banner { from { transform: translateY(-8px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+/* --- speech bubble (the pet talks) --- */
+#bubble {
+  position: fixed; left: 104px; top: 34px; max-width: 184px; z-index: 20;
+  background: rgba(38,38,42,.97); color: #f2f2f2; border: 1px solid rgba(255,255,255,.1);
+  border-radius: 12px; padding: 8px 11px; font: 500 12px -apple-system, system-ui, sans-serif;
+  line-height: 1.35; box-shadow: 0 6px 18px rgba(0,0,0,.4); backdrop-filter: blur(8px);
+  transform-origin: left center;
+}
+#bubble[hidden] { display: none; }
+#bubble::before {
+  content: ""; position: absolute; left: -5px; top: 20px; width: 11px; height: 11px;
+  background: inherit; border-left: 1px solid rgba(255,255,255,.1); border-bottom: 1px solid rgba(255,255,255,.1);
+  transform: rotate(45deg);
+}
+#bubble.pop { animation: bubblepop .22s cubic-bezier(.2,1.4,.5,1); }
+@keyframes bubblepop { from { transform: scale(.7); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 body.levelup #spark { animation: levelpop 1.2s ease; }
 @keyframes levelpop {
   0% { transform: scale(1); }

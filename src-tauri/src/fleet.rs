@@ -379,6 +379,11 @@ impl Fleet {
         rows
     }
 
+    /// Count of sessions currently working — feeds the "N agents cooking" reaction.
+    pub fn working_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.status == SessionStatus::Working).count()
+    }
+
     /// Distinct non-empty cwds of live sessions — the repos the git watcher polls.
     pub fn session_cwds(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
