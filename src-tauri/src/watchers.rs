@@ -53,7 +53,7 @@ pub fn spawn_battery(handle: AppHandle, state: Arc<AppState>) {
         if !state.source_enabled("battery") {
             continue;
         }
-        let Some((pct, charging)) = read_battery() else {
+        let Some((pct, charging)) = crate::battery::read_mac() else {
             continue;
         };
         let (sev, line) = if !charging && pct < LOW_BATTERY_PCT {
@@ -66,30 +66,6 @@ pub fn spawn_battery(handle: AppHandle, state: Arc<AppState>) {
         let (mood, notify) = state.ingest_status("battery", "internal", sev, &line, BATTERY_TTL_MS, now);
         deliver(&handle, &state, now, mood, notify);
     });
-}
-
-/// Parse `pmset -g batt` → (percent, is_plugged_in). Returns None if pmset is
-/// unavailable or the output has no percentage (e.g. a desktop with no battery).
-fn read_battery() -> Option<(u32, bool)> {
-    let out = Command::new("pmset").args(["-g", "batt"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let pct = parse_pct(&text)?;
-    // The header line reads "Now drawing from 'AC Power'" when plugged in.
-    let charging = text.contains("AC Power");
-    Some((pct, charging))
-}
-
-/// The battery percentage is the run of digits immediately preceding the first '%'.
-fn parse_pct(text: &str) -> Option<u32> {
-    let idx = text.find('%')?;
-    let digits: String = text[..idx].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.chars().rev().collect::<String>().parse().ok()
 }
 
 /// Poll the git working tree of each live session's repo and latch a
@@ -141,21 +117,4 @@ fn git_status(cwd: &str) -> Option<String> {
         parts.push(format!("{ahead} ahead"));
     }
     Some(parts.join(" \u{00b7} "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_percent_from_pmset_output() {
-        let s = " -InternalBattery-0 (id=1234)\t87%; discharging; 3:21 remaining present: true";
-        assert_eq!(parse_pct(s), Some(87));
-    }
-
-    #[test]
-    fn parses_full_charge_and_no_battery() {
-        assert_eq!(parse_pct("100%; charged; 0:00 remaining"), Some(100));
-        assert_eq!(parse_pct("Now drawing from 'AC Power'\nno batteries"), None);
-    }
 }

@@ -1,3 +1,4 @@
+mod battery;
 mod config;
 mod events;
 mod fleet;
@@ -421,7 +422,8 @@ pub fn run() {
             beeline_session,
             get_config,
             set_config,
-            get_progress
+            get_progress,
+            battery::get_batteries
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
