@@ -1,15 +1,18 @@
+mod config;
 mod events;
 mod fleet;
 mod mood;
 mod redact;
 mod server;
 mod state;
+mod watchers;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
 
+use config::Config;
 use events::StoredEvent;
 use fleet::{SessionCard, TermInfo};
 use state::AppState;
@@ -203,6 +206,18 @@ fn fleet_roster(state: tauri::State<'_, Arc<AppState>>) -> Vec<SessionCard> {
     state.roster(now_ms())
 }
 
+/// The persisted settings (character/name/accent/mute/snooze/enabled sources).
+#[tauri::command]
+fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Config {
+    state.config_snapshot()
+}
+
+/// Replace the persisted settings wholesale (settings UI writes the full object).
+#[tauri::command]
+fn set_config(state: tauri::State<'_, Arc<AppState>>, config: Config) {
+    state.set_config(config);
+}
+
 /// Per-row "Go →": acknowledge (if beckoning) and raise that session's terminal.
 #[tauri::command]
 fn beeline_session(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppState>>, key: String) -> bool {
@@ -310,7 +325,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let shared = Arc::new(AppState::new());
+            // Load persisted settings (mute/snooze/character) from the same dir as
+            // position.json, so tray toggles survive a relaunch.
+            let config_dir = app.path().app_config_dir().unwrap_or_default();
+            let shared = Arc::new(AppState::with_dir(config_dir));
             app.manage(shared.clone());
 
             if let Some(window) = app.get_webview_window("main") {
@@ -333,6 +351,12 @@ pub fn run() {
             let handle = app.handle().clone();
             let server_state = shared.clone();
             tauri::async_runtime::spawn(server::run(handle, server_state));
+
+            // Universal in-process watchers — a dev signal (git) and a life signal
+            // (battery). Both are capped board-only/Alert in state::source_cap, so
+            // they add to the card without turning the pet into a firehose.
+            watchers::spawn_battery(app.handle().clone(), shared.clone());
+            watchers::spawn_git(app.handle().clone(), shared.clone());
 
             let tick_handle = app.handle().clone();
             let tick_state = shared.clone();
@@ -383,7 +407,9 @@ pub fn run() {
             save_position,
             beeline_worst,
             fleet_roster,
-            beeline_session
+            beeline_session,
+            get_config,
+            set_config
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -13,11 +13,17 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .row.muted { color: #888; justify-content: center; }
 .row.hero .line { font-weight: 600; }
 .dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; align-self: center; }
+/* Unified Severity vocabulary: beckon > alert > active > good > info. */
 .dot.beckon { background: #7c6cff; }
-.dot.failed { background: #8a8f98; }
-.dot.working { background: #c96442; }
-.dot.done { background: #e8a04d; }
-.dot.idle { background: #888; }
+.dot.alert { background: #e5484d; }
+.dot.active { background: #c96442; }
+.dot.good { background: #e8a04d; }
+.dot.info { background: #888; }
+/* Source badge on non-Claude (git/battery) rows. */
+.badge { flex: 0 0 auto; font-size: 9px; text-transform: uppercase; letter-spacing: .04em;
+  padding: 1px 5px; border-radius: 5px; background: rgba(255,255,255,.1); color: #bbb; }
+.badge.git { background: rgba(124,108,255,.18); color: #b7adff; }
+.badge.battery { background: rgba(232,160,77,.18); color: #f0c07a; }
 .repo { flex: 0 0 auto; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa; }
 .line { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .age { flex: 0 0 auto; color: #888; font-variant-numeric: tabular-nums; }

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::Value;
 
+use crate::config::Config;
 use crate::events::{Event, RingBuffer, StoredEvent};
-use crate::fleet::{basename, BeckonTarget, EventKind, Fleet, FleetEvent, SessionCard, TermInfo};
+use crate::fleet::{basename, BeckonTarget, EventKind, Fleet, FleetEvent, SessionCard, Severity, TermInfo};
 use crate::mood::Mood;
 use crate::redact::{redact_str, redact_value};
 
@@ -20,22 +22,23 @@ const PER_KEY_COOLDOWN_MS: u64 = 60_000;
 const GLOBAL_COOLDOWN_MS: u64 = 4_000;
 
 /// Rations the scarce native-notification channel — the only one that pierces
-/// fullscreen — so a busy engineer never trains himself to ignore it.
+/// fullscreen — so a busy engineer never trains himself to ignore it. Mute/snooze
+/// now live in the persisted `Config` (checked in `governor_should_notify`); the
+/// governor holds only the volatile dedupe/cooldown/edge maps.
 struct Governor {
-    muted: bool,
-    snooze_until: u64,
     last_notified: HashMap<String, u64>,
     global_last: u64,
+    /// Last-seen severity rank per latched channel key, for edge-triggering: a
+    /// re-upserted channel (watchers poll on a timer) only proposes a notification
+    /// when it becomes strictly MORE urgent than we last saw it.
+    channel_rank: HashMap<String, u8>,
 }
 
 impl Governor {
     fn new() -> Self {
-        Self { muted: false, snooze_until: 0, last_notified: HashMap::new(), global_last: 0 }
+        Self { last_notified: HashMap::new(), global_last: 0, channel_rank: HashMap::new() }
     }
     fn should_notify(&mut self, dedupe_key: &str, now: u64) -> bool {
-        if self.muted || now < self.snooze_until {
-            return false;
-        }
         // Keep the dedupe map bounded to recently-notified keys.
         self.last_notified.retain(|_, t| now.saturating_sub(*t) < PER_KEY_COOLDOWN_MS);
         // `global_last == 0` means we've never notified — don't gate the first one.
@@ -51,20 +54,69 @@ impl Governor {
         self.global_last = now;
         true
     }
+
+    /// Edge detector for latched channels: true only when `key` just became more
+    /// urgent (rank strictly decreased) than last seen — or is seen for the first
+    /// time. Records the new rank either way. Prevents a watcher that re-asserts
+    /// the same critical status every poll from re-notifying on every poll.
+    fn channel_escalated(&mut self, key: &str, rank: u8) -> bool {
+        match self.channel_rank.insert(key.to_string(), rank) {
+            Some(prev) => rank < prev,
+            None => true,
+        }
+    }
+}
+
+/// How high a given source is allowed to drive the FACE — the identity guard that
+/// keeps "see everything" from becoming a firehose. Anything capped at `Info`
+/// shows only on the card and can never animate the spark or fire a notification.
+fn source_cap(source: &str) -> Severity {
+    match source {
+        // Battery may reach Alert when critically low (a sanctioned face-driver).
+        "battery" => Severity::Alert,
+        // Git and every unknown/external source are board-only by default.
+        _ => Severity::Info,
+    }
 }
 
 pub struct AppState {
     pub buffer: Mutex<RingBuffer>,
     fleet: Mutex<Fleet>,
     governor: Mutex<Governor>,
+    config: Mutex<Config>,
+    /// Where `config.json` lives; `None` in unit tests (persistence becomes a no-op).
+    config_dir: Option<PathBuf>,
 }
 
 impl AppState {
+    /// In-memory state with default config and no persistence — used by unit tests.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self {
             buffer: Mutex::new(RingBuffer::new(50)),
             fleet: Mutex::new(Fleet::new()),
             governor: Mutex::new(Governor::new()),
+            config: Mutex::new(Config::default()),
+            config_dir: None,
+        }
+    }
+
+    /// Production constructor: load persisted `Config` from `dir` and remember it
+    /// so mute/snooze/character changes are written back there.
+    pub fn with_dir(dir: PathBuf) -> Self {
+        let config = Config::load(&dir);
+        Self {
+            buffer: Mutex::new(RingBuffer::new(50)),
+            fleet: Mutex::new(Fleet::new()),
+            governor: Mutex::new(Governor::new()),
+            config: Mutex::new(config),
+            config_dir: Some(dir),
+        }
+    }
+
+    fn persist_config(&self, cfg: &Config) {
+        if let Some(dir) = &self.config_dir {
+            cfg.save(dir);
         }
     }
 
@@ -151,18 +203,95 @@ impl AppState {
     }
 
     pub fn governor_should_notify(&self, dedupe_key: &str, now_ms: u64) -> bool {
+        // Mute / snooze are persisted policy (Config); dedupe / cooldown are volatile
+        // (Governor). Check policy first so a muted app never even consults the maps.
+        {
+            let cfg = self.config.lock().unwrap();
+            if cfg.muted || now_ms < cfg.snooze_until {
+                return false;
+            }
+        }
         self.governor.lock().unwrap().should_notify(dedupe_key, now_ms)
     }
 
-    /// Returns the new muted state.
+    /// Upsert a latched status from a universal source (watcher or POST /status):
+    /// redact the line, apply the per-source cap, update the board, and — only on a
+    /// genuine severity *escalation* to a notable level — propose a notification.
+    /// Returns the new aggregate mood plus that optional candidate (the caller still
+    /// routes it through `governor_should_notify`, exactly like `ingest`).
+    pub fn ingest_status(
+        &self,
+        source: &str,
+        key: &str,
+        severity: Severity,
+        line: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> (Mood, Option<Notify>) {
+        let capped = severity.cap(source_cap(source));
+        let line = redact_str(line);
+        let mood = self.fleet.lock().unwrap().upsert_status(
+            source.to_string(),
+            key.to_string(),
+            capped,
+            line.clone(),
+            ttl_ms,
+            now_ms,
+        );
+
+        let ck = format!("{source}:{key}");
+        let escalated = self.governor.lock().unwrap().channel_escalated(&ck, capped.rank());
+        let notify = if escalated && capped.notable() {
+            Some(Notify {
+                title: status_title(source),
+                body: if line.is_empty() { "needs attention".into() } else { line },
+                dedupe_key: format!("{ck}:status"),
+            })
+        } else {
+            None
+        };
+        (mood, notify)
+    }
+
+    pub fn source_enabled(&self, source: &str) -> bool {
+        self.config.lock().unwrap().source_enabled(source)
+    }
+
+    /// Distinct repo cwds of live sessions — the set the git watcher polls.
+    pub fn session_cwds(&self) -> Vec<String> {
+        self.fleet.lock().unwrap().session_cwds()
+    }
+
+    pub fn config_snapshot(&self) -> Config {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn set_config(&self, new: Config) {
+        let mut cfg = self.config.lock().unwrap();
+        *cfg = new;
+        self.persist_config(&cfg);
+    }
+
+    /// Returns the new muted state, persisted to `Config` so it survives relaunch.
     pub fn toggle_mute(&self) -> bool {
-        let mut g = self.governor.lock().unwrap();
-        g.muted = !g.muted;
-        g.muted
+        let mut cfg = self.config.lock().unwrap();
+        cfg.muted = !cfg.muted;
+        self.persist_config(&cfg);
+        cfg.muted
     }
 
     pub fn snooze(&self, until_ms: u64) {
-        self.governor.lock().unwrap().snooze_until = until_ms;
+        let mut cfg = self.config.lock().unwrap();
+        cfg.snooze_until = until_ms;
+        self.persist_config(&cfg);
+    }
+}
+
+/// Notification title for a status escalation, per source.
+fn status_title(source: &str) -> String {
+    match source {
+        "battery" => "Battery low".into(),
+        other => format!("{other} needs attention"),
     }
 }
 
@@ -511,7 +640,47 @@ mod tests {
         s.ingest(ev("PreToolUse", serde_json::json!({"session_id":"s1","cwd":"/home/u/web","tool_name":"Bash","tool_input":{"command":"cargo test"}})), 100);
         let r = s.roster(100);
         assert_eq!(r[0].repo, "web");
-        assert_eq!(r[0].status, "working");
+        assert_eq!(r[0].status, "active");
         assert_eq!(r[0].activity.as_deref(), Some("running tests"));
+    }
+
+    #[test]
+    fn status_cap_keeps_git_board_only() {
+        let s = AppState::new();
+        // Even if a git upsert *asks* for Alert, the per-source cap forces Info:
+        // the face stays Idle and no notification is proposed.
+        let (mood, notify) = s.ingest_status("git", "web", Severity::Alert, "3 dirty · 2 ahead", 60_000, 100);
+        assert_eq!(mood, Mood::Idle);
+        assert!(notify.is_none());
+        let r = s.roster(100);
+        assert_eq!(r[0].source, "git");
+        assert_eq!(r[0].status, "info");
+    }
+
+    #[test]
+    fn battery_low_escalates_and_notifies_once() {
+        let s = AppState::new();
+        let (mood, notify) = s.ingest_status("battery", "internal", Severity::Alert, "12% \u{00b7} unplugged", 60_000, 100);
+        assert_eq!(mood, Mood::Concerned);
+        assert_eq!(notify.expect("battery alert proposes a notification").title, "Battery low");
+        // Re-asserting the same Alert on the next poll must NOT re-propose (edge-trigger).
+        let (_m, n2) = s.ingest_status("battery", "internal", Severity::Alert, "11% \u{00b7} unplugged", 60_000, 160);
+        assert!(n2.is_none());
+    }
+
+    #[test]
+    fn status_line_is_redacted() {
+        let s = AppState::new();
+        s.ingest_status("git", "web", Severity::Info, "token sk-ABCDEFGHIJKLMNOP dirty", 60_000, 100);
+        assert!(!s.roster(100)[0].activity.as_deref().unwrap().contains("sk-ABCDEFGHIJKLMNOP"));
+    }
+
+    #[test]
+    fn mute_persists_via_config_and_gates_notify() {
+        let s = AppState::new();
+        assert!(!s.config_snapshot().muted);
+        s.toggle_mute();
+        assert!(s.config_snapshot().muted);
+        assert!(!s.governor_should_notify("x:beckon", 1_000));
     }
 }

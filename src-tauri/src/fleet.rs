@@ -58,6 +58,95 @@ enum SessionStatus {
     Idle,
 }
 
+/// The unified urgency axis across ALL sources (Claude sessions + status channels).
+/// Worst (lowest rank) wins in the fold; it maps to the spark's Mood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Beckon,
+    Alert,
+    Active,
+    Good,
+    Info,
+}
+
+impl Severity {
+    pub fn rank(self) -> u8 {
+        match self {
+            Severity::Beckon => 0,
+            Severity::Alert => 1,
+            Severity::Active => 2,
+            Severity::Good => 3,
+            Severity::Info => 4,
+        }
+    }
+    /// Parse the free-text `severity` hint from a POST /status payload; anything
+    /// unrecognized is treated as the quiet `Info` floor (fail-safe, never louder).
+    pub fn from_hint(s: &str) -> Severity {
+        match s {
+            "beckon" => Severity::Beckon,
+            "alert" => Severity::Alert,
+            "active" => Severity::Active,
+            "good" => Severity::Good,
+            _ => Severity::Info,
+        }
+    }
+    /// Clamp so this is no MORE urgent than `ceiling` (the per-source cap). A
+    /// source capped at `Info` can never express anything louder — the identity
+    /// guard that keeps "see everything" from becoming a firehose.
+    pub fn cap(self, ceiling: Severity) -> Severity {
+        if self.rank() >= ceiling.rank() { self } else { ceiling }
+    }
+    /// Whether this severity is urgent enough to justify a native notification
+    /// (only Beckon / Alert pierce; Active/Good/Info stay silent on the board).
+    pub fn notable(self) -> bool {
+        self.rank() <= Severity::Alert.rank()
+    }
+    fn to_mood(self) -> Mood {
+        match self {
+            Severity::Beckon => Mood::Beckon,
+            Severity::Alert => Mood::Concerned,
+            Severity::Active => Mood::Focused,
+            Severity::Good => Mood::Happy,
+            Severity::Info => Mood::Idle,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Severity::Beckon => "beckon",
+            Severity::Alert => "alert",
+            Severity::Active => "active",
+            Severity::Good => "good",
+            Severity::Info => "info",
+        }
+    }
+}
+
+fn worse(a: Severity, b: Severity) -> Severity {
+    if a.rank() <= b.rank() { a } else { b }
+}
+
+fn sev_of(s: SessionStatus) -> Severity {
+    match s {
+        SessionStatus::Beckoning => Severity::Beckon,
+        SessionStatus::Failed => Severity::Alert,
+        SessionStatus::Working => Severity::Active,
+        SessionStatus::Done => Severity::Good,
+        SessionStatus::Idle => Severity::Info,
+    }
+}
+
+/// A latched non-Claude status item (git/battery/CI/…) upserted via POST /status
+/// or an in-process watcher. Lives until its ttl expires or it is re-upserted.
+#[derive(Clone, Debug)]
+struct StatusThing {
+    source: String,
+    key: String,
+    severity: Severity,
+    line: String,
+    last_ms: u64,
+    ttl_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Session {
     status: SessionStatus,
@@ -85,11 +174,12 @@ pub struct FleetEvent {
     pub activity: Option<String>,
 }
 
-/// A per-session row for the activity card (worst-first roster). Serializable
-/// straight to the frontend; question/error are already redacted upstream.
+/// A row for the activity card (worst-first roster) — a Claude session OR a
+/// status channel. Serializable straight to the frontend; text is redacted.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionCard {
     pub key: String,
+    pub source: String,
     pub repo: String,
     pub status: &'static str,
     pub activity: Option<String>,
@@ -100,6 +190,7 @@ pub struct SessionCard {
 
 pub struct Fleet {
     sessions: HashMap<String, Session>,
+    channels: HashMap<String, StatusThing>,
 }
 
 /// A session that is currently asking for the user (worst-first target for beeline).
@@ -113,7 +204,23 @@ pub struct BeckonTarget {
 
 impl Fleet {
     pub fn new() -> Self {
-        Self { sessions: HashMap::new() }
+        Self { sessions: HashMap::new(), channels: HashMap::new() }
+    }
+
+    /// Upsert a latched status channel (git/battery/CI/…), keyed by source:key.
+    /// The caller (state::ingest_status) has already applied the per-source cap.
+    pub fn upsert_status(
+        &mut self,
+        source: String,
+        key: String,
+        severity: Severity,
+        line: String,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Mood {
+        let ck = format!("{source}:{key}");
+        self.channels.insert(ck, StatusThing { source, key, severity, line, last_ms: now_ms, ttl_ms });
+        self.fold(now_ms)
     }
 
     /// Apply an event to a session and return the new aggregate mood.
@@ -190,6 +297,8 @@ impl Fleet {
             // Evict fully-idle sessions once they've slept, to bound the map.
             !(s.status == SessionStatus::Idle && age >= SLEEP_MS)
         });
+        // Expire latched status channels past their ttl.
+        self.channels.retain(|_, t| now_ms.saturating_sub(t.last_ms) < t.ttl_ms);
         self.fold(now_ms)
     }
 
@@ -236,24 +345,48 @@ impl Fleet {
         })
     }
 
-    /// The whole fleet as worst-first card rows (status tier, then longest-waiting).
+    /// The whole board (Claude sessions + status channels) as worst-first card
+    /// rows (severity tier, then longest-waiting).
     pub fn roster(&self, now_ms: u64) -> Vec<SessionCard> {
         let mut rows: Vec<SessionCard> = self
             .sessions
             .iter()
             .map(|(k, s)| SessionCard {
                 key: k.clone(),
+                source: "claude".into(),
                 repo: basename(&s.cwd),
-                status: status_str(s.status),
+                status: sev_of(s.status).as_str(),
                 activity: s.activity.clone(),
                 pending: s.pending.clone(),
                 error: s.error.clone(),
                 age_ms: now_ms.saturating_sub(s.last_ms),
             })
             .collect();
+        for t in self.channels.values() {
+            rows.push(SessionCard {
+                key: t.key.clone(),
+                source: t.source.clone(),
+                repo: t.key.clone(),
+                status: t.severity.as_str(),
+                activity: Some(t.line.clone()),
+                pending: None,
+                error: None,
+                age_ms: now_ms.saturating_sub(t.last_ms),
+            });
+        }
         // Tier ascending (beckon first); within a tier, longest-waiting first.
         rows.sort_by(|a, b| tier(a.status).cmp(&tier(b.status)).then(b.age_ms.cmp(&a.age_ms)));
         rows
+    }
+
+    /// Distinct non-empty cwds of live sessions — the repos the git watcher polls.
+    pub fn session_cwds(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.sessions
+            .values()
+            .map(|s| s.cwd.clone())
+            .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+            .collect()
     }
 
     // Used by tests; kept for deferred notification coalescing ("N agents waiting").
@@ -262,60 +395,51 @@ impl Fleet {
         self.sessions.values().filter(|s| s.status == SessionStatus::Beckoning).count()
     }
 
-    /// Worst-first fold across the whole fleet. Scans ALL sessions before
-    /// deciding, so a beckon always wins over a failure regardless of map order.
+    /// Worst-first fold across the WHOLE board (Claude sessions + status channels)
+    /// on the unified Severity axis, then mapped to a Mood. Scans everything, so
+    /// a beckon always wins regardless of map order or source.
     fn fold(&self, now_ms: u64) -> Mood {
-        let mut any_beckon = false;
-        let mut any_failed = false;
-        let mut any_working = false;
-        let mut any_done = false;
-        let mut newest_idle = 0u64;
-        let mut has_session = false;
+        let mut worst: Option<Severity> = None;
+        let mut newest_info = 0u64;
         for s in self.sessions.values() {
-            has_session = true;
-            match s.status {
-                SessionStatus::Beckoning => any_beckon = true,
-                SessionStatus::Failed => any_failed = true,
-                SessionStatus::Working => any_working = true,
-                SessionStatus::Done => any_done = true,
-                SessionStatus::Idle => newest_idle = newest_idle.max(s.last_ms),
+            let sev = sev_of(s.status);
+            if sev == Severity::Info {
+                newest_info = newest_info.max(s.last_ms);
             }
+            worst = Some(worst.map_or(sev, |w| worse(w, sev)));
         }
-        if any_beckon {
-            Mood::Beckon
-        } else if any_failed {
-            Mood::Concerned
-        } else if any_working {
-            Mood::Focused
-        } else if any_done {
-            Mood::Happy
-        } else if !has_session {
-            Mood::Sleeping
-        } else if now_ms.saturating_sub(newest_idle) >= SLEEP_MS {
-            Mood::Sleeping
-        } else {
-            Mood::Idle
+        for t in self.channels.values() {
+            // Channels feed the WORST severity but never the wakefulness clock:
+            // an Info-capped source (git, normal battery) can raise the board's
+            // floor to Info at most, and with no live session to keep it awake the
+            // decay branch below lets the spark still fall asleep. So a board-only
+            // source is fully invisible to the FACE — it only ever shows in the card.
+            worst = Some(worst.map_or(t.severity, |w| worse(w, t.severity)));
+        }
+        match worst {
+            None => Mood::Sleeping,
+            Some(Severity::Info) => {
+                if now_ms.saturating_sub(newest_info) >= SLEEP_MS {
+                    Mood::Sleeping
+                } else {
+                    Mood::Idle
+                }
+            }
+            Some(sev) => sev.to_mood(),
         }
     }
 }
 
-fn status_str(s: SessionStatus) -> &'static str {
-    match s {
-        SessionStatus::Beckoning => "beckon",
-        SessionStatus::Failed => "failed",
-        SessionStatus::Working => "working",
-        SessionStatus::Done => "done",
-        SessionStatus::Idle => "idle",
-    }
-}
-
+/// Sort key for a severity name (the `Severity::as_str` vocabulary). Mirrors
+/// `Severity::rank`, but operates on the serialized string a card carries so the
+/// roster can rank Claude rows and channel rows uniformly. Unknown → last.
 fn tier(status: &str) -> u8 {
     match status {
         "beckon" => 0,
-        "failed" => 1,
-        "working" => 2,
-        "done" => 3,
-        _ => 4,
+        "alert" => 1,
+        "active" => 2,
+        "good" => 3,
+        _ => 4, // "info" and anything unrecognized
     }
 }
 
@@ -446,9 +570,10 @@ mod tests {
         f.apply("sB".into(), EventKind::Beckon, FleetEvent { cwd: "/home/u/payments-api".into(), pending: Some("Allow Bash?".into()), ..Default::default() }, 80);
         let r = f.roster(200);
         assert_eq!(r[0].status, "beckon");
+        assert_eq!(r[0].source, "claude");
         assert_eq!(r[0].repo, "payments-api");
-        assert_eq!(r[1].status, "failed");
-        assert_eq!(r[2].status, "working");
+        assert_eq!(r[1].status, "alert");
+        assert_eq!(r[2].status, "active");
         assert_eq!(r[2].activity.as_deref(), Some("editing checkout.tsx"));
     }
 
@@ -469,5 +594,60 @@ mod tests {
         assert_eq!(t.cwd, "/r");
         assert_eq!(t.term.tmux, "%2");
         assert!(f.target_for("nope").is_none());
+    }
+
+    #[test]
+    fn status_channel_appears_in_roster_source_tagged() {
+        let mut f = Fleet::new();
+        f.upsert_status("git".into(), "web".into(), Severity::Info, "3 dirty · 2 ahead".into(), 60_000, 100);
+        let r = f.roster(150);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].source, "git");
+        assert_eq!(r[0].status, "info");
+        assert_eq!(r[0].activity.as_deref(), Some("3 dirty · 2 ahead"));
+        assert_eq!(r[0].age_ms, 50);
+    }
+
+    #[test]
+    fn info_channel_stays_board_only_and_does_not_move_face() {
+        let mut f = Fleet::new();
+        // A board-only (Info-capped) source is present but must NOT drive the spark:
+        // with no Claude activity the face stays Idle, not some louder mood.
+        assert_eq!(f.upsert_status("git".into(), "web".into(), Severity::Info, "clean".into(), 60_000, 100), Mood::Idle);
+        // And it never outranks a real Claude working session.
+        f.apply("s".into(), EventKind::Working, FleetEvent::default(), 100);
+        assert_eq!(f.tick(100), Mood::Focused);
+    }
+
+    #[test]
+    fn alert_channel_drives_face_to_concerned() {
+        let mut f = Fleet::new();
+        // A sanctioned face-driver (e.g. critical battery) escalates the spark.
+        assert_eq!(
+            f.upsert_status("battery".into(), "internal".into(), Severity::Alert, "12% · unplugged".into(), 60_000, 100),
+            Mood::Concerned
+        );
+    }
+
+    #[test]
+    fn status_channel_expires_after_ttl() {
+        let mut f = Fleet::new();
+        f.upsert_status("battery".into(), "internal".into(), Severity::Alert, "12% · unplugged".into(), 30_000, 1_000);
+        assert_eq!(f.tick(1_000 + 30_000 - 1), Mood::Concerned);
+        // Past the ttl the latched thing is dropped → board empties → Sleeping.
+        assert_eq!(f.tick(1_000 + 30_000), Mood::Sleeping);
+        assert!(f.roster(1_000 + 30_000).is_empty());
+    }
+
+    #[test]
+    fn reupsert_refreshes_and_can_lower_severity() {
+        let mut f = Fleet::new();
+        f.upsert_status("battery".into(), "internal".into(), Severity::Alert, "12% · unplugged".into(), 60_000, 100);
+        // Re-upsert with the same source:key replaces in place (charger plugged in).
+        assert_eq!(
+            f.upsert_status("battery".into(), "internal".into(), Severity::Info, "48% · charging".into(), 60_000, 200),
+            Mood::Idle
+        );
+        assert_eq!(f.roster(200).len(), 1);
     }
 }

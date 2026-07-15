@@ -22,6 +22,28 @@ pub struct StoredEvent {
     pub received_ms: u64,
 }
 
+/// A latched status upsert (POST /status) from a universal source — a watcher or
+/// any external tool. Unlike the dense transient `Event` stream, a status "thing"
+/// persists on the board until its `ttl_ms` lapses or it is re-upserted by
+/// `source:key`. `severity` is a hint; the per-source cap in `state` has final say.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct StatusUpdate {
+    pub source: String,
+    pub key: String,
+    /// Freeform state label (e.g. "dirty", "discharging") — informational only.
+    #[serde(default)]
+    pub state: String,
+    /// Human one-liner shown on the card (redacted before storage).
+    #[serde(default)]
+    pub line: String,
+    /// How long this thing stays latched with no refresh (0 → a sane default).
+    #[serde(default)]
+    pub ttl_ms: u64,
+    /// Requested severity ("beckon"/"alert"/"active"/"good"/"info"); capped per source.
+    #[serde(default)]
+    pub severity: String,
+}
+
 pub struct RingBuffer {
     cap: usize,
     items: VecDeque<StoredEvent>,

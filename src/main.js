@@ -35,19 +35,23 @@ function fmtAge(ms) {
   return `${Math.floor(min / 60)}h`;
 }
 
+// The card speaks the unified Severity vocabulary (beckon/alert/active/good/info).
+// Non-Claude channels (git/battery) carry their human line in `activity`.
 function lineFor(s) {
+  if (s.source !== "claude") return s.activity || "—";
   if (s.status === "beckon") return s.pending || "needs you";
-  if (s.status === "failed") return (s.error || "failed").split("\n")[0];
-  if (s.status === "working") return s.activity || "working…";
-  if (s.status === "done") return "done";
-  return "idle";
+  if (s.status === "alert") return (s.error || "failed").split("\n")[0];
+  if (s.status === "active") return s.activity || "working…";
+  if (s.status === "good") return "done";
+  return s.activity || "idle";
 }
 
 // Build the card from the worst-first fleet roster (safe DOM, no innerHTML).
 function renderCard(roster) {
   card.replaceChildren();
-  // Idle sessions never get a row — they collapse into the census only.
-  const rows = roster.filter((s) => s.status !== "idle");
+  // Idle Claude sessions collapse into the census (no row). Board-only channels
+  // (git/battery) are also "info" but belong to another source — keep those.
+  const rows = roster.filter((s) => !(s.source === "claude" && s.status === "info"));
   if (!roster.length) {
     const r = document.createElement("div");
     r.className = "row muted";
@@ -68,6 +72,13 @@ function renderCard(roster) {
     const dot = document.createElement("span");
     dot.className = `dot ${s.status}`;
     row.appendChild(dot);
+    // Tag non-Claude rows with a small source badge (git/battery/…).
+    if (s.source && s.source !== "claude") {
+      const badge = document.createElement("span");
+      badge.className = `badge ${s.source}`;
+      badge.textContent = s.source;
+      row.appendChild(badge);
+    }
     const repo = document.createElement("span");
     repo.className = "repo";
     repo.textContent = s.repo || "—";
@@ -76,7 +87,8 @@ function renderCard(roster) {
     line.className = "line";
     line.textContent = lineFor(s);
     row.appendChild(line);
-    if (s.status !== "working") {
+    // Active (working) rows omit an age; everything else shows how long it's waited.
+    if (s.status !== "active") {
       const age = document.createElement("span");
       age.className = "age";
       age.textContent = fmtAge(s.age_ms);
@@ -97,18 +109,20 @@ function renderCard(roster) {
       card.appendChild(qrow);
     }
   });
-  // Census from the FULL roster (idle sessions live here, not as rows).
+  // Census counts the Claude fleet (idle sessions live here, not as rows); the
+  // repo count is drawn from Claude sessions, not the git/battery channels.
   let working = 0, done = 0, idle = 0;
   const repos = new Set();
   for (const s of roster) {
-    if (s.status === "working") working++;
-    else if (s.status === "done") done++;
-    else if (s.status === "idle") idle++;
+    if (s.source !== "claude") continue;
+    if (s.status === "active") working++;
+    else if (s.status === "good") done++;
+    else if (s.status === "info") idle++;
     if (s.repo) repos.add(s.repo);
   }
   const moreWaiting = rows
     .slice(ROW_CAP)
-    .filter((s) => s.status === "beckon" || s.status === "failed").length;
+    .filter((s) => s.status === "beckon" || s.status === "alert").length;
   const parts = [];
   if (moreWaiting) parts.push(`+${moreWaiting} more waiting`);
   if (working) parts.push(`${working} working`);
