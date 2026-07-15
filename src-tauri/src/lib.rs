@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 use events::StoredEvent;
-use fleet::TermInfo;
+use fleet::{SessionCard, TermInfo};
 use state::AppState;
 
 #[cfg(target_os = "macos")]
@@ -197,6 +197,25 @@ fn beeline_worst(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppState>>) 
     true
 }
 
+/// The whole fleet as worst-first card rows for the activity card.
+#[tauri::command]
+fn fleet_roster(state: tauri::State<'_, Arc<AppState>>) -> Vec<SessionCard> {
+    state.roster(now_ms())
+}
+
+/// Per-row "Go →": acknowledge (if beckoning) and raise that session's terminal.
+#[tauri::command]
+fn beeline_session(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppState>>, key: String) -> bool {
+    let Some(target) = state.beeline_target(&key) else {
+        return false;
+    };
+    let now = now_ms();
+    state.ack(&target.key, now);
+    raise_terminal(&target.term, &target.cwd);
+    let _ = app.emit("buddy://mood", state.tick(now));
+    true
+}
+
 /// Best-effort raise of the terminal an agent is blocked in — tmux by pane,
 /// iTerm2 by session id, Terminal.app by tty — falling back to opening the cwd.
 /// (macOS will prompt once for Automation permission to control the terminal.)
@@ -359,7 +378,13 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![recent_events, save_position, beeline_worst])
+        .invoke_handler(tauri::generate_handler![
+            recent_events,
+            save_position,
+            beeline_worst,
+            fleet_roster,
+            beeline_session
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

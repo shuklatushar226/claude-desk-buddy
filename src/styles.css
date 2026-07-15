@@ -9,9 +9,22 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   box-shadow: 0 8px 24px rgba(0,0,0,.35); backdrop-filter: blur(8px);
 }
 #card[hidden] { display: none; }
-.card-head { font-weight: 600; margin-bottom: 6px; color: #d97757; text-transform: capitalize; }
-.row { padding: 3px 0; border-top: 1px solid rgba(255,255,255,.08); }
-.row.muted { color: #888; border: 0; }
+.row { display: flex; align-items: baseline; gap: 6px; padding: 3px 0; }
+.row.muted { color: #888; justify-content: center; }
+.row.hero .line { font-weight: 600; }
+.dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; align-self: center; }
+.dot.beckon { background: #7c6cff; }
+.dot.failed { background: #8a8f98; }
+.dot.working { background: #c96442; }
+.dot.done { background: #e8a04d; }
+.dot.idle { background: #888; }
+.repo { flex: 0 0 auto; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa; }
+.line { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.age { flex: 0 0 auto; color: #888; font-variant-numeric: tabular-nums; }
+.qrow { display: flex; justify-content: flex-end; padding: 0 0 4px 13px; }
+.go { background: #7c6cff; color: #fff; border: 0; border-radius: 6px; padding: 2px 10px; font: 11px inherit; cursor: pointer; }
+.go:hover { background: #9385ff; }
+.census { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.08); color: #888; font-size: 11px; }
 #burst { fill: #d97757; transition: fill .4s ease; transform-origin: 50% 50%; }
 .eye { fill: #1a1a1a; }
 

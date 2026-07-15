@@ -23,39 +23,109 @@ const card = document.getElementById("card");
 let cardOpen = false;
 const MOOD = () => document.body.dataset.mood;
 
-// Build the card body from a list of StoredEvents (safe DOM, no innerHTML).
-function renderCard(events) {
+const ROW_CAP = 6;
+let refreshTimer = null;
+let ageTimer = null;
+
+function fmtAge(ms) {
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  return `${Math.floor(min / 60)}h`;
+}
+
+function lineFor(s) {
+  if (s.status === "beckon") return s.pending || "needs you";
+  if (s.status === "failed") return (s.error || "failed").split("\n")[0];
+  if (s.status === "working") return s.activity || "working…";
+  if (s.status === "done") return "done";
+  return "idle";
+}
+
+// Build the card from the worst-first fleet roster (safe DOM, no innerHTML).
+function renderCard(roster) {
   card.replaceChildren();
-  const head = document.createElement("div");
-  head.className = "card-head";
-  head.textContent = `mood: ${MOOD()}`;
-  card.appendChild(head);
-  if (events.length) {
-    for (const s of events) {
-      const row = document.createElement("div");
-      row.className = "row";
-      row.textContent = s.event.detail
-        ? `${s.event.type} — ${s.event.detail}`
-        : s.event.type;
-      card.appendChild(row);
-    }
-  } else {
-    const row = document.createElement("div");
-    row.className = "row muted";
-    row.textContent = "no activity yet";
-    card.appendChild(row);
+  if (!roster.length) {
+    const r = document.createElement("div");
+    r.className = "row muted";
+    r.textContent = "All quiet · 0 active";
+    card.appendChild(r);
+    return;
   }
+  const shown = roster.slice(0, ROW_CAP);
+  shown.forEach((s, i) => {
+    const row = document.createElement("div");
+    row.className = i === 0 ? "row hero" : "row";
+    const dot = document.createElement("span");
+    dot.className = `dot ${s.status}`;
+    row.appendChild(dot);
+    const repo = document.createElement("span");
+    repo.className = "repo";
+    repo.textContent = s.repo || "—";
+    row.appendChild(repo);
+    const line = document.createElement("span");
+    line.className = "line";
+    line.textContent = lineFor(s);
+    row.appendChild(line);
+    if (s.status !== "working") {
+      const age = document.createElement("span");
+      age.className = "age";
+      age.textContent = fmtAge(s.age_ms);
+      row.appendChild(age);
+    }
+    card.appendChild(row);
+    if (s.status === "beckon") {
+      const qrow = document.createElement("div");
+      qrow.className = "qrow";
+      const btn = document.createElement("button");
+      btn.className = "go";
+      btn.textContent = "Go →";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        invoke("beeline_session", { key: s.key });
+      });
+      qrow.appendChild(btn);
+      card.appendChild(qrow);
+    }
+  });
+  // Census from the FULL roster (not just the shown rows).
+  let working = 0, done = 0;
+  const repos = new Set();
+  for (const s of roster) {
+    if (s.status === "working") working++;
+    else if (s.status === "done") done++;
+    if (s.repo) repos.add(s.repo);
+  }
+  const moreWaiting = roster
+    .slice(ROW_CAP)
+    .filter((s) => s.status === "beckon" || s.status === "failed").length;
+  const parts = [];
+  if (moreWaiting) parts.push(`+${moreWaiting} more waiting`);
+  if (working) parts.push(`${working} working`);
+  if (done) parts.push(`${done} done`);
+  parts.push(`${repos.size} repo${repos.size === 1 ? "" : "s"}`);
+  const census = document.createElement("div");
+  census.className = "census";
+  census.textContent = parts.join(" · ");
+  card.appendChild(census);
 }
 
 async function onSparkClick() {
   if (cardOpen) return closeCard();
   cardOpen = true;
-  renderCard(await invoke("recent_events", { n: 5 }));
+  renderCard(await invoke("fleet_roster"));
   await win.setSize(new LogicalSize(300, 260));
   card.hidden = false;
+  // Tick ages / dim decayed rows while open, even with no new event.
+  ageTimer = setInterval(async () => {
+    if (cardOpen) renderCard(await invoke("fleet_roster"));
+  }, 3000);
 }
 
 async function closeCard() {
+  clearInterval(ageTimer);
+  clearTimeout(refreshTimer);
   card.hidden = true;
   cardOpen = false;
   await win.setSize(new LogicalSize(160, 160));
@@ -64,17 +134,27 @@ async function closeCard() {
 // A click on a beckoning spark beelines you to the blocked terminal (and
 // acknowledges it); otherwise it opens the activity card.
 async function handleSparkClick() {
+  // If exactly one agent is beckoning, one click jumps straight to it; if
+  // several are, open the roster so you can choose which to handle.
   if (MOOD() === "beckon") {
-    const went = await invoke("beeline_worst");
-    if (went) return;
+    const roster = await invoke("fleet_roster");
+    const beckons = roster.filter((s) => s.status === "beckon").length;
+    if (beckons === 1) {
+      const went = await invoke("beeline_worst");
+      if (went) return;
+    }
   }
   onSparkClick();
 }
 
-// Live-refresh the activity card when a new event arrives while it's open,
-// so the buddy feels reactive rather than a snapshot frozen at click time.
-await listen("buddy://event", async () => {
-  if (cardOpen) renderCard(await invoke("recent_events", { n: 5 }));
+// Live-refresh the roster when events arrive while the card is open, debounced
+// so a burst of hook events doesn't thrash the render.
+await listen("buddy://event", () => {
+  if (!cardOpen) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(async () => {
+    if (cardOpen) renderCard(await invoke("fleet_roster"));
+  }, 200);
 });
 
 // Click-away: clicking outside the card (and not on the spark) closes it.

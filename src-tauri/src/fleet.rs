@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
+
 use crate::mood::Mood;
 
 /// A session decays from a transient status back to Idle after this long with no
@@ -63,6 +65,10 @@ struct Session {
     term: TermInfo,
     pending: Option<String>,
     error: Option<String>,
+    /// Synthesized "doing X" line (from the latest tool event); None until a tool runs.
+    activity: Option<String>,
+    #[allow(dead_code)] // reserved for session-age on the hero (follow-on)
+    first_ms: u64,
     last_ms: u64,
 }
 
@@ -74,6 +80,22 @@ pub struct FleetEvent {
     pub term: TermInfo,
     pub pending: Option<String>,
     pub error: Option<String>,
+    /// Present only when the event carried a tool (so a tool-less Working event
+    /// preserves the prior activity line instead of blanking it).
+    pub activity: Option<String>,
+}
+
+/// A per-session row for the activity card (worst-first roster). Serializable
+/// straight to the frontend; question/error are already redacted upstream.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionCard {
+    pub key: String,
+    pub repo: String,
+    pub status: &'static str,
+    pub activity: Option<String>,
+    pub pending: Option<String>,
+    pub error: Option<String>,
+    pub age_ms: u64,
 }
 
 pub struct Fleet {
@@ -106,6 +128,8 @@ impl Fleet {
             term: TermInfo::default(),
             pending: None,
             error: None,
+            activity: None,
+            first_ms: now_ms,
             last_ms: now_ms,
         });
         s.last_ms = now_ms;
@@ -129,6 +153,12 @@ impl Fleet {
                 s.status = SessionStatus::Working;
                 s.pending = None;
                 s.error = None;
+                // Only update the activity line when this event carried a tool;
+                // a tool-less Working event (UserPromptSubmit/SessionStart/
+                // SubagentStart) must NOT blank the last real line.
+                if ev.activity.is_some() {
+                    s.activity = ev.activity;
+                }
             }
             EventKind::Done => {
                 s.status = SessionStatus::Done;
@@ -196,6 +226,36 @@ impl Fleet {
         self.sessions.get(key).map(|s| s.term.clone())
     }
 
+    /// The beeline target for any session (per-row "Go →"), not just the worst beckon.
+    pub fn target_for(&self, key: &str) -> Option<BeckonTarget> {
+        self.sessions.get(key).map(|s| BeckonTarget {
+            key: key.to_string(),
+            cwd: s.cwd.clone(),
+            term: s.term.clone(),
+            pending: s.pending.clone(),
+        })
+    }
+
+    /// The whole fleet as worst-first card rows (status tier, then longest-waiting).
+    pub fn roster(&self, now_ms: u64) -> Vec<SessionCard> {
+        let mut rows: Vec<SessionCard> = self
+            .sessions
+            .iter()
+            .map(|(k, s)| SessionCard {
+                key: k.clone(),
+                repo: basename(&s.cwd),
+                status: status_str(s.status),
+                activity: s.activity.clone(),
+                pending: s.pending.clone(),
+                error: s.error.clone(),
+                age_ms: now_ms.saturating_sub(s.last_ms),
+            })
+            .collect();
+        // Tier ascending (beckon first); within a tier, longest-waiting first.
+        rows.sort_by(|a, b| tier(a.status).cmp(&tier(b.status)).then(b.age_ms.cmp(&a.age_ms)));
+        rows
+    }
+
     // Used by tests; kept for deferred notification coalescing ("N agents waiting").
     #[allow(dead_code)]
     pub fn beckon_count(&self) -> usize {
@@ -237,6 +297,31 @@ impl Fleet {
             Mood::Idle
         }
     }
+}
+
+fn status_str(s: SessionStatus) -> &'static str {
+    match s {
+        SessionStatus::Beckoning => "beckon",
+        SessionStatus::Failed => "failed",
+        SessionStatus::Working => "working",
+        SessionStatus::Done => "done",
+        SessionStatus::Idle => "idle",
+    }
+}
+
+fn tier(status: &str) -> u8 {
+    match status {
+        "beckon" => 0,
+        "failed" => 1,
+        "working" => 2,
+        "done" => 3,
+        _ => 4,
+    }
+}
+
+/// Last path segment — repo name from a cwd, filename from a path. Empty in → "".
+pub(crate) fn basename(p: &str) -> String {
+    p.trim_end_matches('/').rsplit('/').next().unwrap_or(p).to_string()
 }
 
 #[cfg(test)]
@@ -351,5 +436,38 @@ mod tests {
         assert_eq!(t.key, "old");
         assert_eq!(t.term.iterm, "abc");
         assert_eq!(f.term_for("old").unwrap(), term);
+    }
+
+    #[test]
+    fn roster_is_worst_first_with_activity_and_repo() {
+        let mut f = Fleet::new();
+        f.apply("sA".into(), EventKind::Working, FleetEvent { cwd: "/home/u/web".into(), activity: Some("editing checkout.tsx".into()), ..Default::default() }, 100);
+        f.apply("sC".into(), EventKind::Failure, FleetEvent { cwd: "/home/u/auth-svc".into(), error: Some("build failed".into()), ..Default::default() }, 90);
+        f.apply("sB".into(), EventKind::Beckon, FleetEvent { cwd: "/home/u/payments-api".into(), pending: Some("Allow Bash?".into()), ..Default::default() }, 80);
+        let r = f.roster(200);
+        assert_eq!(r[0].status, "beckon");
+        assert_eq!(r[0].repo, "payments-api");
+        assert_eq!(r[1].status, "failed");
+        assert_eq!(r[2].status, "working");
+        assert_eq!(r[2].activity.as_deref(), Some("editing checkout.tsx"));
+    }
+
+    #[test]
+    fn tool_less_working_preserves_activity() {
+        let mut f = Fleet::new();
+        f.apply("s".into(), EventKind::Working, FleetEvent { activity: Some("running tests".into()), ..Default::default() }, 100);
+        // A tool-less Working event (e.g. SubagentStart) must NOT blank the line.
+        f.apply("s".into(), EventKind::Working, FleetEvent::default(), 200);
+        assert_eq!(f.roster(200)[0].activity.as_deref(), Some("running tests"));
+    }
+
+    #[test]
+    fn target_for_any_session() {
+        let mut f = Fleet::new();
+        f.apply("s".into(), EventKind::Working, FleetEvent { cwd: "/r".into(), term: TermInfo { tmux: "%2".into(), ..Default::default() }, ..Default::default() }, 100);
+        let t = f.target_for("s").unwrap();
+        assert_eq!(t.cwd, "/r");
+        assert_eq!(t.term.tmux, "%2");
+        assert!(f.target_for("nope").is_none());
     }
 }
