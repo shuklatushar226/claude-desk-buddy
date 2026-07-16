@@ -83,13 +83,26 @@ fn order_front(window: &tauri::WebviewWindow) {
     }
 }
 
+/// The largest in-monitor offset that still leaves the window fully on-screen.
+/// Monitor sizes and window positions are PHYSICAL pixels, so the window's own
+/// physical `outer_size` must be used here — the 160×160 in tauri.conf.json is
+/// LOGICAL, i.e. 320×320 on a 2× Retina display. Subtracting the logical size
+/// from physical bounds is what let the pet hang off the bottom of the screen.
+fn window_bounds(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> (i32, i32) {
+    let size = window
+        .outer_size()
+        .unwrap_or_else(|_| tauri::PhysicalSize::new(320, 320));
+    let max_x = (monitor.size().width as i32 - size.width as i32).max(0);
+    let max_y = (monitor.size().height as i32 - size.height as i32).max(0);
+    (max_x, max_y)
+}
+
 /// Place the window on the monitor the cursor is currently on, at the saved
 /// offset-within-monitor (default near the top-left). This makes the buddy
 /// launch on the screen the user is actually using, not the primary display.
 fn place_on_current_screen(window: &tauri::WebviewWindow) {
-    const W: i32 = 160;
-    const H: i32 = 160;
-    let (off_x, off_y) = read_saved_offset(window.app_handle()).unwrap_or((40, 40));
+    const DEFAULT_OFFSET: (i32, i32) = (40, 40);
+    let saved = read_saved_offset(window.app_handle()).unwrap_or(DEFAULT_OFFSET);
     let Ok(cursor) = window.cursor_position() else {
         return;
     };
@@ -100,8 +113,15 @@ fn place_on_current_screen(window: &tauri::WebviewWindow) {
             _ => return,
         },
     };
-    let max_x = (target.size().width as i32 - W).max(0);
-    let max_y = (target.size().height as i32 - H).max(0);
+    let (max_x, max_y) = window_bounds(window, &target);
+    // An offset saved on a different (taller/wider) display doesn't fit here.
+    // Clamping it would jam the pet flush against an edge — under the Dock, where
+    // it reads as "gone" — so fall back to the default corner instead.
+    let (off_x, off_y) = if saved.0 > max_x || saved.1 > max_y || saved.0 < 0 || saved.1 < 0 {
+        DEFAULT_OFFSET
+    } else {
+        saved
+    };
     let x = target.position().x + off_x.clamp(0, max_x);
     let y = target.position().y + off_y.clamp(0, max_y);
     let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
@@ -146,8 +166,6 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
 /// preserving the buddy's offset within the monitor. All coordinates are
 /// Tauri physical pixels (top-left origin) — no native conversion needed.
 fn spawn_screen_follow(window: tauri::WebviewWindow) {
-    const W: i32 = 160;
-    const H: i32 = 160;
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         // Skip while the pet is hidden — nothing to follow.
@@ -170,10 +188,9 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
         let Ok(win_pos) = window.outer_position() else {
             continue;
         };
-        // Keep the same offset within the monitor, clamped so the 160px window
-        // stays fully on-screen on the (possibly differently sized) target.
-        let max_x = (target.size().width as i32 - W).max(0);
-        let max_y = (target.size().height as i32 - H).max(0);
+        // Keep the same offset within the monitor, clamped so the window stays
+        // fully on-screen on the (possibly differently sized/scaled) target.
+        let (max_x, max_y) = window_bounds(&window, &target);
         let off_x = (win_pos.x - current.position().x).clamp(0, max_x);
         let off_y = (win_pos.y - current.position().y).clamp(0, max_y);
         let _ = window.set_position(tauri::PhysicalPosition::new(
@@ -315,9 +332,19 @@ fn position_path(app: &tauri::AppHandle) -> PathBuf {
 /// is on (rather than pinning it to one display's absolute coordinates).
 #[tauri::command]
 fn save_position(app: tauri::AppHandle, x: i32, y: i32) {
+    // Resolve the monitor by the window's OWN top-left corner rather than trusting
+    // `current_monitor()`, which can report the primary display while the window
+    // lives on another. That mismatch subtracts the wrong origin and yields an
+    // offset larger than any screen (e.g. y=3514), which then pins the pet to an
+    // edge — or off it — on the next launch.
     let (mx, my) = app
         .get_webview_window("main")
-        .and_then(|w| w.current_monitor().ok().flatten())
+        .and_then(|w| {
+            w.monitor_from_point(x as f64, y as f64)
+                .ok()
+                .flatten()
+                .or_else(|| w.current_monitor().ok().flatten())
+        })
         .map(|m| (m.position().x, m.position().y))
         .unwrap_or((0, 0));
     let _ = std::fs::write(position_path(&app), format!("[{},{}]", x - mx, y - my));
