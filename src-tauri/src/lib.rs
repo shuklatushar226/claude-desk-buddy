@@ -4,11 +4,9 @@ mod events;
 mod fleet;
 mod game;
 mod mood;
-mod recap;
 mod redact;
 mod server;
 mod state;
-mod usage;
 mod watchers;
 
 use std::path::PathBuf;
@@ -386,15 +384,10 @@ pub fn run() {
                 let mut last = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    let now = now_ms();
-                    let mood = tick_state.tick(now);
+                    let mood = tick_state.tick(now_ms());
                     if last != Some(mood) {
                         let _ = tick_handle.emit("buddy://mood", mood);
                         last = Some(mood);
-                    }
-                    // Time-driven reactions (e.g. the evening recap prompt).
-                    if let Some(r) = tick_state.tick_reactions(now) {
-                        let _ = tick_handle.emit("buddy://say", &r);
                     }
                 }
             });
@@ -464,9 +457,7 @@ pub fn run() {
             get_config,
             set_config,
             get_progress,
-            battery::get_batteries,
-            usage::get_usage,
-            recap::get_recap
+            battery::get_batteries
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

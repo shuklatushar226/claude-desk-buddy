@@ -157,102 +157,6 @@ async function refreshBattery() {
   batteryEl.replaceChildren(...bats.map(ringEl));
 }
 
-// --- Claude usage (from ~/.claude/stats-cache.json) --------------------------
-function fmtNum(n) {
-  if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + "B";
-  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
-  return String(n);
-}
-function prettyModel(id) {
-  if (!id) return "";
-  const m = id.toLowerCase();
-  const fam = ["opus", "sonnet", "haiku", "fable"].find((f) => m.includes(f));
-  if (!fam) return id.split("/").pop().slice(0, 16);
-  const ver = id.match(/(\d+)-(\d+)/)?.[0].replace("-", ".") || id.match(/-(\d+)(?:\b|$)/)?.[1] || "";
-  return `${fam[0].toUpperCase()}${fam.slice(1)} ${ver}`.trim();
-}
-function statTile(value, label) {
-  const t = div("stat-tile");
-  t.appendChild(div("stat-value", fmtNum(value)));
-  t.appendChild(div("stat-label", label));
-  return t;
-}
-function sparkline(vals) {
-  const wrap = div("spark");
-  const list = vals && vals.length ? vals : [0];
-  const max = Math.max(1, ...list);
-  for (const v of list) {
-    const bar = div("spark-bar");
-    bar.style.height = `${Math.max(3, Math.round((v / max) * 100))}%`;
-    wrap.appendChild(bar);
-  }
-  return wrap;
-}
-function renderUsage(u) {
-  const box = div("usage");
-  if (!u || !u.today_date) {
-    box.appendChild(div("row muted", "No Claude usage data yet"));
-    return box;
-  }
-  const tiles = div("stat-tiles");
-  tiles.append(statTile(u.sessions, "sessions"), statTile(u.messages, "messages"), statTile(u.tools, "tool calls"));
-  box.appendChild(tiles);
-  box.appendChild(sparkline(u.spark));
-  const parts = [];
-  if (u.top_model) parts.push(prettyModel(u.top_model));
-  parts.push(`${fmtNum(u.tokens)} tok today`);
-  parts.push(`${fmtNum(u.week_tokens)} · 7d`);
-  if (u.stale) parts.push(`as of ${u.as_of}`);
-  box.appendChild(div("usage-caption", parts.join(" · ")));
-  return box;
-}
-
-// --- daily recap (dev journal) -----------------------------------------------
-function renderRecap(r) {
-  const box = div("recap");
-  if (!r || !r.summary) return box;
-  box.appendChild(div("recap-summary", r.summary));
-  const bits = [];
-  if (r.commits) bits.push(`${r.commits} commit${r.commits === 1 ? "" : "s"} today`);
-  if (r.repos && r.repos.length) bits.push(r.repos.slice(0, 4).join(", "));
-  if (bits.length) box.appendChild(div("recap-repos", bits.join(" · ")));
-  const btn = document.createElement("button");
-  btn.className = "copybtn";
-  btn.textContent = "Copy for standup";
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    copyRecap(r, btn);
-  });
-  box.appendChild(btn);
-  return box;
-}
-function recapMarkdown(r) {
-  const lines = [`**Today**${r.date ? ` (${r.date})` : ""}`, r.summary];
-  lines.push(`- ${r.sessions} sessions · ${r.messages} messages · ${r.tools} tool calls`);
-  if (r.commits) lines.push(`- ${r.commits} commits across ${r.repos.join(", ")}`);
-  if (r.flow_min >= 15) lines.push(`- longest flow: ${r.flow_min} min`);
-  return lines.join("\n");
-}
-async function copyRecap(r, btn) {
-  const md = recapMarkdown(r);
-  try {
-    await navigator.clipboard.writeText(md);
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = md;
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand("copy");
-    } catch {}
-    ta.remove();
-  }
-  const old = btn.textContent;
-  btn.textContent = "Copied ✓";
-  setTimeout(() => (btn.textContent = old), 1500);
-}
-
 // --- activity (fleet roster, folded in from the old card) --------------------
 function lineFor(s) {
   if (s.source !== "claude") return s.activity || "—";
@@ -369,19 +273,13 @@ async function pickCharacter(id) {
 
 // --- the one panel -----------------------------------------------------------
 async function renderPanel() {
-  const [cfg, prog, roster, usage, recap] = await Promise.all([
+  const [cfg, prog, roster] = await Promise.all([
     invoke("get_config"),
     invoke("get_progress"),
     invoke("fleet_roster"),
-    invoke("get_usage"),
-    invoke("get_recap"),
   ]);
   panel.replaceChildren();
   panel.appendChild(renderHero(cfg, prog));
-
-  panel.appendChild(sectionHead("Today"));
-  panel.appendChild(renderRecap(recap));
-  panel.appendChild(renderUsage(usage));
 
   panel.appendChild(sectionHead("Battery"));
   batteryEl = div("rings");
@@ -451,7 +349,6 @@ const POOLS = {
   fleet: ["🔥 {count} agents cooking", "{count} sessions at once 🤹", "busy — {count} running"],
   flow: ["🔥 {mins}-min flow, you're cooking", "{mins} min locked in 🎯", "deep in it — {mins} min"],
   morning: ["☀️ back at it!", "morning! ready when you are ☕", "let's go 🌅"],
-  recap: ["📓 today's recap is ready", "want your day in review? 📓", "wrapped up? peek at today 📓"],
 };
 let bubbleTimer = null;
 function phraseFor(p) {
@@ -471,16 +368,12 @@ function say(p) {
   bubble.classList.remove("pop");
   void bubble.offsetWidth; // restart the pop animation
   bubble.classList.add("pop");
-  // A recap bubble is a one-tap shortcut into the panel.
-  bubble.onclick = p.kind === "recap" ? () => { hideBubble(); openPanel(); } : null;
-  bubble.style.cursor = p.kind === "recap" ? "pointer" : "default";
   win.setSize(new LogicalSize(300, 160));
   clearTimeout(bubbleTimer);
   bubbleTimer = setTimeout(hideBubble, 4500);
 }
 function hideBubble() {
   bubble.hidden = true;
-  bubble.onclick = null;
   if (!panelOpen) win.setSize(new LogicalSize(160, 160));
 }
 await listen("buddy://say", (e) => say(e.payload));

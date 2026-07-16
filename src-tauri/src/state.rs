@@ -103,13 +103,13 @@ impl ReactionGovernor {
     fn new() -> Self {
         Self { last_ms: 0, last_kind: String::new() }
     }
-    /// High-priority cues (beckon/failure/recap) may pre-empt the ambient cooldown;
+    /// High-priority cues (beckon/failure) may pre-empt the ambient cooldown;
     /// the same cue never repeats within a minute; a small floor prevents double-fire.
     fn allow(&mut self, kind: &str, now: u64) -> bool {
         const COOLDOWN_MS: u64 = 28_000;
         const FLOOR_MS: u64 = 4_000;
         const SAME_MS: u64 = 60_000;
-        let high = matches!(kind, "beckon" | "failure" | "recap");
+        let high = matches!(kind, "beckon" | "failure");
         if self.last_ms != 0 {
             let since = now.saturating_sub(self.last_ms);
             if since < FLOOR_MS {
@@ -131,32 +131,20 @@ impl ReactionGovernor {
 const FLOW_GAP_MS: u64 = 12 * 60_000;
 const FLOW_MILESTONES: [u32; 3] = [30, 60, 90];
 
-/// Per-day activity pulse: powers flow reactions ("90-min flow"), the morning cue,
-/// the evening recap prompt, and the recap's "longest flow". Days are UTC-day numbers
-/// (now_ms / 86_400_000) — good enough for a fun daily reset.
+/// Per-day activity pulse: powers the flow reactions ("90-min flow") and the
+/// morning cue. Days are UTC-day numbers (now_ms / 86_400_000) — good enough for
+/// a fun daily reset.
 struct Pulse {
     day: u64,
     last_event_ms: u64,
     flow_start_ms: u64,
-    longest_flow_ms: u64,
     milestones: u8,
-    events_today: u32,
-    recap_offered: bool,
     started: bool,
 }
 
 impl Pulse {
     fn new(day: u64) -> Self {
-        Self {
-            day,
-            last_event_ms: 0,
-            flow_start_ms: 0,
-            longest_flow_ms: 0,
-            milestones: 0,
-            events_today: 0,
-            recap_offered: false,
-            started: false,
-        }
+        Self { day, last_event_ms: 0, flow_start_ms: 0, milestones: 0, started: false }
     }
 }
 
@@ -250,11 +238,6 @@ impl AppState {
         cfg.pet_talks
     }
 
-    /// Longest continuous flow (minutes) today — for the recap.
-    pub fn longest_flow_min(&self) -> u32 {
-        (self.pulse.lock().unwrap().longest_flow_ms / 60_000) as u32
-    }
-
     /// Record activity at `now`, advancing the flow tracker. Returns the flow
     /// milestones just crossed and whether this is the first activity of a new day.
     fn note_activity(&self, now: u64) -> (Vec<u32>, bool) {
@@ -273,9 +256,7 @@ impl AppState {
         }
         p.started = true;
         p.last_event_ms = now;
-        p.events_today = p.events_today.saturating_add(1);
         let flow_len = now.saturating_sub(p.flow_start_ms);
-        p.longest_flow_ms = p.longest_flow_ms.max(flow_len);
         let mut crossed = Vec::new();
         for (i, &m) in FLOW_MILESTONES.iter().enumerate() {
             let bit = 1u8 << i;
@@ -330,27 +311,6 @@ impl AppState {
         }
     }
 
-    /// Time-driven reactions (called from the 1s tick loop): once per active day,
-    /// when the fleet has gone quiet, offer the evening recap.
-    pub fn tick_reactions(&self, now: u64) -> Option<Reaction> {
-        if !self.pet_talks() || self.is_pet_hidden() {
-            return None;
-        }
-        let (offer, flow_min) = {
-            let mut p = self.pulse.lock().unwrap();
-            let quiet = p.last_event_ms != 0 && now.saturating_sub(p.last_event_ms) > 5 * 60_000;
-            let active_day = p.events_today >= 20;
-            let offer = quiet && active_day && !p.recap_offered;
-            if offer {
-                p.recap_offered = true;
-            }
-            (offer, (p.longest_flow_ms / 60_000) as u32)
-        };
-        if offer && self.reactions.lock().unwrap().allow("recap", now) {
-            return Some(Reaction { kind: "recap".into(), repo: String::new(), count: 0, mins: flow_min });
-        }
-        None
-    }
 
     /// The one hot path: classify the event, redact it, update the fleet, and
     /// return the redacted stored event, the new aggregate mood, and an optional
@@ -981,7 +941,6 @@ mod tests {
         let r = s.react_to_event(&work(), 30 * 60_000).expect("flow reaction");
         assert_eq!(r.kind, "flow");
         assert_eq!(r.mins, 30);
-        assert_eq!(s.longest_flow_min(), 30);
     }
 
     #[test]
