@@ -156,6 +156,17 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
                 if !w.is_visible().unwrap_or(false) {
                     return;
                 }
+                // Safety net: if the pet has ended up off ALL monitors (a bad saved
+                // offset, a multi-monitor glitch, a wander/drag edge case), pull it
+                // back onto a screen so it can never get stuck invisible.
+                if let Ok(pos) = w.outer_position() {
+                    let sz = w.outer_size().unwrap_or(tauri::PhysicalSize::new(320, 320));
+                    let cx = pos.x as f64 + sz.width as f64 / 2.0;
+                    let cy = pos.y as f64 + sz.height as f64 / 2.0;
+                    if matches!(w.monitor_from_point(cx, cy), Ok(None) | Err(_)) {
+                        place_on_current_screen(&w);
+                    }
+                }
                 if let Ok(ptr) = w.ns_window() {
                     // SAFETY: valid NSWindow pointer for the live window; called
                     // on the main thread as AppKit requires.
@@ -327,7 +338,7 @@ fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
             // Footstep bob overlaid on the committed position (gait), clamped on-screen.
             phase += 2.0 * std::f64::consts::PI * BOB_HZ * DT;
             let bob = phase.sin() * BOB_AMP;
-            let cx = nx.round() as i32;
+            let cx = nx.clamp(lo_x, hi_x).round() as i32;
             let cy = (ny + bob).clamp(lo_y, hi_y).round() as i32;
             let _ = window.set_position(tauri::PhysicalPosition::new(cx, cy));
             last_set = (cx, cy);
@@ -467,22 +478,27 @@ fn position_path(app: &tauri::AppHandle) -> PathBuf {
 /// is on (rather than pinning it to one display's absolute coordinates).
 #[tauri::command]
 fn save_position(app: tauri::AppHandle, x: i32, y: i32) {
-    // Resolve the monitor by the window's OWN top-left corner rather than trusting
-    // `current_monitor()`, which can report the primary display while the window
-    // lives on another. That mismatch subtracts the wrong origin and yields an
-    // offset larger than any screen (e.g. y=3514), which then pins the pet to an
-    // edge — or off it — on the next launch.
-    let (mx, my) = app
-        .get_webview_window("main")
-        .and_then(|w| {
-            w.monitor_from_point(x as f64, y as f64)
-                .ok()
-                .flatten()
-                .or_else(|| w.current_monitor().ok().flatten())
-        })
-        .map(|m| (m.position().x, m.position().y))
-        .unwrap_or((0, 0));
-    let _ = std::fs::write(position_path(&app), format!("[{},{}]", x - mx, y - my));
+    // Resolve the monitor by the window's OWN top-left corner (falling back to the
+    // window centre, then current_monitor) — `current_monitor()` alone can report
+    // the primary display while the window lives on another, subtracting the wrong
+    // origin. Then CLAMP the offset to that monitor's on-screen bounds, so a stale
+    // or miscomputed value can never persist an off-screen position (e.g. the
+    // [2512,3774] that stranded the pet). A clamped offset is always re-applicable.
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(m) = w
+        .monitor_from_point(x as f64, y as f64)
+        .ok()
+        .flatten()
+        .or_else(|| w.current_monitor().ok().flatten())
+    else {
+        return;
+    };
+    let (max_x, max_y) = window_bounds(&w, &m);
+    let off_x = (x - m.position().x).clamp(0, max_x);
+    let off_y = (y - m.position().y).clamp(0, max_y);
+    let _ = std::fs::write(position_path(&app), format!("[{},{}]", off_x, off_y));
 }
 
 /// Read the saved offset-within-monitor written by `save_position`.
