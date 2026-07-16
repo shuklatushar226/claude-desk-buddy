@@ -107,6 +107,22 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 .ring-name { font-size: 9.5px; color: #9aa; max-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ring-disc.charging { filter: drop-shadow(0 0 4px rgba(63,185,80,.5)); }
 
+/* Spotify now playing */
+.np-wrap[hidden] { display: none; }
+.np { display: flex; align-items: center; gap: 10px; }
+.np-art { flex: 0 0 auto; width: 46px; height: 46px; border-radius: 8px; overflow: hidden; background: rgba(255,255,255,.08); display: flex; align-items: center; justify-content: center; }
+.np-art img { width: 100%; height: 100%; object-fit: cover; cursor: pointer; display: block; }
+.np-art-fallback { font-size: 20px; }
+.np-meta { flex: 1 1 auto; min-width: 0; }
+.np-title { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-artist { color: #9aa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+.np-controls { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
+.np-btn { display: flex; align-items: center; justify-content: center; border: 0; background: transparent; color: #ddd; cursor: pointer; border-radius: 50%; padding: 0; }
+.np-btn.prev, .np-btn.next { width: 26px; height: 26px; font-size: 13px; }
+.np-btn.play { width: 32px; height: 32px; font-size: 14px; background: #fff; color: #111; }
+.np-btn.prev:hover, .np-btn.next:hover { background: rgba(255,255,255,.12); }
+.np-btn.play:hover { background: #e8e8e8; }
+
 /* activity (folded-in fleet roster) */
 .activity { display: flex; flex-direction: column; }
 .row.hero-row .line { font-weight: 600; }

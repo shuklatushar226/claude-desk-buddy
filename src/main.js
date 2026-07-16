@@ -42,8 +42,11 @@ await win.onMoved(({ payload }) => {
 let panelOpen = false;
 let refreshTimer = null;
 let batteryTimer = null;
+let spotifyTimer = null;
 let batteryEl = null;
 let activityEl = null;
+let spotifyEl = null;
+let spotifyTitle = null;
 const MOOD = () => document.body.dataset.mood;
 const ROW_CAP = 6;
 
@@ -160,6 +163,83 @@ async function refreshBattery() {
     return;
   }
   batteryEl.replaceChildren(...bats.map(ringEl));
+}
+
+// --- Spotify now playing -----------------------------------------------------
+function ctlBtn(cls, glyph, onClick) {
+  const b = document.createElement("button");
+  b.className = `np-btn ${cls}`;
+  b.textContent = glyph;
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onClick();
+  });
+  return b;
+}
+function renderNowPlaying(np) {
+  const box = div("np");
+  // Album art (only rebuilt when the track changes; onerror → glyph fallback).
+  const art = div("np-art");
+  if (np.art_url) {
+    const img = document.createElement("img");
+    img.src = np.art_url;
+    img.alt = "";
+    img.addEventListener("error", () => {
+      art.replaceChildren(div("np-art-fallback", "🎵"));
+    });
+    img.addEventListener("click", (e) => {
+      e.stopPropagation();
+      invoke("spotify_activate");
+    });
+    art.appendChild(img);
+  } else {
+    art.appendChild(div("np-art-fallback", "🎵"));
+  }
+  box.appendChild(art);
+
+  const meta = div("np-meta");
+  meta.appendChild(div("np-title", np.title || "—"));
+  meta.appendChild(div("np-artist", np.artist || ""));
+  box.appendChild(meta);
+
+  const controls = div("np-controls");
+  controls.appendChild(ctlBtn("prev", "⏮", () => act("spotify_prev")));
+  controls.appendChild(ctlBtn("play", np.status === "playing" ? "⏸" : "▶", () => act("spotify_playpause")));
+  controls.appendChild(ctlBtn("next", "⏭", () => act("spotify_next")));
+  box.appendChild(controls);
+  return box;
+}
+async function act(cmd) {
+  try {
+    await invoke(cmd);
+  } catch {}
+  // Spotify updates async — reflect the new state shortly after.
+  setTimeout(refreshSpotify, 400);
+}
+async function refreshSpotify() {
+  let np = { status: "closed" };
+  try {
+    np = await invoke("spotify_state");
+  } catch {}
+  if (!panelOpen || !spotifyEl) return;
+  const active = np.status === "playing" || np.status === "paused";
+  // Auto-hide the whole section (header + widget) when nothing is playing.
+  const header = spotifyEl.previousSibling;
+  if (header && header.classList?.contains("section-head")) header.hidden = !active;
+  spotifyEl.hidden = !active;
+  if (!active) {
+    spotifyTitle = null;
+    return;
+  }
+  // Only rebuild when the track changed (avoids art flicker); else just flip the
+  // play/pause glyph.
+  if (np.title !== spotifyTitle) {
+    spotifyTitle = np.title;
+    spotifyEl.replaceChildren(renderNowPlaying(np));
+  } else {
+    const play = spotifyEl.querySelector(".np-btn.play");
+    if (play) play.textContent = np.status === "playing" ? "⏸" : "▶";
+  }
 }
 
 // --- activity (fleet roster, folded in from the old card) --------------------
@@ -286,6 +366,15 @@ async function renderPanel() {
   panel.replaceChildren();
   panel.appendChild(renderHero(cfg, prog));
 
+  // Now Playing — the header + widget auto-hide until Spotify has something on.
+  const npHead = sectionHead("Now Playing");
+  npHead.hidden = true;
+  panel.appendChild(npHead);
+  spotifyEl = div("np-wrap");
+  spotifyEl.hidden = true;
+  panel.appendChild(spotifyEl);
+  spotifyTitle = null;
+
   panel.appendChild(sectionHead("Battery"));
   batteryEl = div("rings");
   batteryEl.appendChild(div("row muted", "Reading…"));
@@ -299,6 +388,7 @@ async function renderPanel() {
   panel.appendChild(renderCharacters(cfg, prog));
 
   refreshBattery();
+  refreshSpotify();
 }
 
 async function openPanel() {
@@ -308,11 +398,13 @@ async function openPanel() {
   await win.setSize(new LogicalSize(360, 460));
   panel.hidden = false;
   batteryTimer = setInterval(refreshBattery, 20000);
+  spotifyTimer = setInterval(refreshSpotify, 2500);
 }
 
 async function closePanel() {
   panelOpen = false;
   clearInterval(batteryTimer);
+  clearInterval(spotifyTimer);
   clearTimeout(refreshTimer);
   panel.hidden = true;
   await win.setSize(new LogicalSize(160, 160));

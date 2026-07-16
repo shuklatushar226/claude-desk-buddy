@@ -6,6 +6,7 @@ mod game;
 mod mood;
 mod redact;
 mod server;
+mod spotify;
 mod state;
 mod watchers;
 
@@ -720,7 +721,12 @@ pub fn run() {
             get_config,
             set_config,
             get_progress,
-            battery::get_batteries
+            battery::get_batteries,
+            spotify::spotify_state,
+            spotify::spotify_playpause,
+            spotify::spotify_next,
+            spotify::spotify_prev,
+            spotify::spotify_activate
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
