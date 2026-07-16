@@ -477,6 +477,23 @@ await listen("buddy://say", (e) => say(e.payload));
 
 await listen("buddy://levelup", (e) => showLevelUp(e.payload));
 await listen("buddy://open-panel", () => (panelOpen ? closePanel() : openPanel()));
+
+// Cross-screen "leap" flourish — the pet squash-stretches in its travel direction
+// while screen-follow glides it to the other monitor.
+let leapTimer = null;
+await listen("buddy://leap", (e) => {
+  const dir = e.payload?.dir || "right";
+  const ms = e.payload?.ms || 450;
+  document.body.dataset.leap = dir;
+  document.body.classList.remove("leaping");
+  void document.body.offsetWidth; // restart the animation
+  document.body.classList.add("leaping");
+  clearTimeout(leapTimer);
+  leapTimer = setTimeout(() => {
+    document.body.classList.remove("leaping");
+    delete document.body.dataset.leap;
+  }, ms + 120);
+});
 await listen("buddy://event", () => {
   if (!panelOpen) return;
   clearTimeout(refreshTimer);

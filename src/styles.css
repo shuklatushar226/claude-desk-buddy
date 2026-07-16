@@ -57,6 +57,26 @@ body[data-mood="beckon"] .eye { transform: scale(1.55); transform-box: fill-box;
 @keyframes hop { 0% { transform: translateY(0) rotate(0); } 40% { transform: translateY(-14px) rotate(20deg); } 100% { transform: translateY(0) rotate(0); } }
 @keyframes beckon { 0%,100% { transform: rotate(-9deg) translateX(-2px); } 50% { transform: rotate(9deg) translateX(2px); } }
 
+/* --- Cross-screen "leap": squash-stretch toward the travel direction, overriding
+   the mood animation for the brief flight. --- */
+body.leaping #spark { animation: leapH .5s cubic-bezier(.4,0,.2,1) !important; }
+body.leaping[data-leap="up"] #spark,
+body.leaping[data-leap="down"] #spark { animation: leapV .5s cubic-bezier(.4,0,.2,1) !important; }
+@keyframes leapH {
+  0%   { transform: scale(1,1); }
+  22%  { transform: scale(.72,1.2) translateY(-4px); }   /* crouch + stretch tall to launch */
+  45%  { transform: scale(1.35,.78); }                    /* stretch along the flight */
+  70%  { transform: scale(.9,1.08); }
+  100% { transform: scale(1,1); }                         /* settle on landing */
+}
+@keyframes leapV {
+  0%   { transform: scale(1,1); }
+  22%  { transform: scale(1.2,.72); }
+  45%  { transform: scale(.78,1.35); }
+  70%  { transform: scale(1.08,.9); }
+  100% { transform: scale(1,1); }
+}
+
 /* --- Unified panel (glass dashboard) --- */
 #panel {
   position: fixed; inset: 8px; box-sizing: border-box; overflow-y: auto;

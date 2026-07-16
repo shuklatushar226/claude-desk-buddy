@@ -11,6 +11,7 @@ mod state;
 mod watchers;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
@@ -98,6 +99,17 @@ fn window_bounds(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> (i3
     (max_x, max_y)
 }
 
+/// Ease-in-out cubic for `t` in [0,1] — accelerate out, decelerate in. Used for the
+/// cross-screen transition glide. Pure.
+fn ease_in_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
 /// Move `cur` toward `target` by at most `max_step` (used to ramp speed smoothly —
 /// acceleration/deceleration instead of instant velocity changes). Pure.
 fn approach(cur: f64, target: f64, max_step: f64) -> f64 {
@@ -164,10 +176,11 @@ fn place_on_current_screen(window: &tauri::WebviewWindow) {
 /// windows, but macOS will not admit a non-activating window into another app's
 /// native-fullscreen Space via public APIs — that case is a known limitation.
 #[cfg(target_os = "macos")]
-fn spawn_keep_on_top(app: tauri::AppHandle) {
+fn spawn_keep_on_top(app: tauri::AppHandle, transitioning: Arc<AtomicBool>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let app2 = app.clone();
+        let transitioning = transitioning.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(w) = app2.get_webview_window("main") {
                 // Don't re-assert front on a hidden pet — that would un-hide it.
@@ -189,7 +202,9 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
                             && wy < mp.y + ms.height as i32
                             && wy + wh > mp.y
                     });
-                    if !mons.is_empty() && !on_screen {
+                    // ...but not mid-transition: the window is legitimately flying
+                    // through the dead-space between monitors then.
+                    if !mons.is_empty() && !on_screen && !transitioning.load(Ordering::Relaxed) {
                         place_on_current_screen(&w);
                     }
                 }
@@ -215,9 +230,11 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
 /// monitor and hop the window onto it when the user moves to another display,
 /// preserving the buddy's offset within the monitor. All coordinates are
 /// Tauri physical pixels (top-left origin) — no native conversion needed.
-fn spawn_screen_follow(window: tauri::WebviewWindow) {
+fn spawn_screen_follow(window: tauri::WebviewWindow, transitioning: Arc<AtomicBool>) {
+    use std::time::{Duration, Instant};
+    const FRAME: Duration = Duration::from_micros(16_667); // ~60fps
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(300));
         // Skip while the pet is hidden — nothing to follow.
         if !window.is_visible().unwrap_or(false) {
             continue;
@@ -238,15 +255,43 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
         let Ok(win_pos) = window.outer_position() else {
             continue;
         };
-        // Keep the same offset within the monitor, clamped so the window stays
-        // fully on-screen on the (possibly differently sized/scaled) target.
+        // Land at the same in-monitor offset, clamped fully on-screen on the
+        // (possibly differently sized/scaled) target.
         let (max_x, max_y) = window_bounds(&window, &target);
         let off_x = (win_pos.x - current.position().x).clamp(0, max_x);
         let off_y = (win_pos.y - current.position().y).clamp(0, max_y);
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            target.position().x + off_x,
-            target.position().y + off_y,
-        ));
+        let (sx, sy) = (win_pos.x as f64, win_pos.y as f64);
+        let (ex, ey) = ((target.position().x + off_x) as f64, (target.position().y + off_y) as f64);
+
+        // Glide across the global coordinate plane instead of teleporting. Duration
+        // scales gently with distance. Pause the walker + safety net for the flight.
+        let dist = ((ex - sx).powi(2) + (ey - sy).powi(2)).sqrt();
+        let dur = (dist / 3600.0).clamp(0.35, 0.65);
+        // Tell the frontend which way to lean the "leap" flourish.
+        let dir = if (ex - sx).abs() >= (ey - sy).abs() {
+            if ex >= sx { "right" } else { "left" }
+        } else if ey >= sy {
+            "down"
+        } else {
+            "up"
+        };
+        transitioning.store(true, Ordering::Relaxed);
+        let _ = window.emit("buddy://leap", serde_json::json!({ "dir": dir, "ms": (dur * 1000.0) as u64 }));
+        let t0 = Instant::now();
+        loop {
+            let frame = Instant::now();
+            let p = t0.elapsed().as_secs_f64() / dur;
+            if p >= 1.0 {
+                break;
+            }
+            let e = ease_in_out_cubic(p);
+            let x = (sx + (ex - sx) * e).round() as i32;
+            let y = (sy + (ey - sy) * e).round() as i32;
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+            pace(frame, FRAME);
+        }
+        let _ = window.set_position(tauri::PhysicalPosition::new(ex.round() as i32, ey.round() as i32));
+        transitioning.store(false, Ordering::Relaxed);
     });
 }
 
@@ -256,7 +301,7 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
 /// pauses. Gated ONLY on the movable toggle; dragging and screen-follow stay live
 /// in both states (an external move is detected and the walk resumes from there).
 /// Pauses while the pet is hidden or the activity panel is open.
-fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
+fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>, transitioning: Arc<AtomicBool>) {
     use std::f64::consts::PI;
     use std::time::{Duration, Instant};
     const FRAME: Duration = Duration::from_micros(16_667); // ~60fps
@@ -305,7 +350,13 @@ fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
                 (Ok(sz), Ok(sf)) if sf > 0.0 => sz.width as f64 / sf > 200.0,
                 _ => false,
             };
-            if !state.is_pet_movable() || !window.is_visible().unwrap_or(false) || paused_logical {
+            // Yield entirely during a cross-screen transition — screen-follow owns
+            // the window then; we re-sync onto the new monitor when it finishes.
+            if !state.is_pet_movable()
+                || !window.is_visible().unwrap_or(false)
+                || paused_logical
+                || transitioning.load(Ordering::Relaxed)
+            {
                 pos = None;
                 target = None;
                 speed = 0.0;
@@ -611,12 +662,14 @@ pub fn run() {
                     order_front(&window);
                 }
                 // Autonomous wandering (movable pet), then follow the active screen
-                // across monitors. Wander gets its own window handle clone.
-                spawn_wander(window.clone(), shared.clone());
-                spawn_screen_follow(window);
+                // across monitors with an animated glide. A shared flag pauses the
+                // walker + safety net while screen-follow owns the window mid-flight.
+                let transitioning = Arc::new(AtomicBool::new(false));
+                spawn_wander(window.clone(), shared.clone(), transitioning.clone());
+                spawn_screen_follow(window, transitioning.clone());
                 // Keep re-asserting front on the active space (incl. fullscreen).
                 #[cfg(target_os = "macos")]
-                spawn_keep_on_top(app.handle().clone());
+                spawn_keep_on_top(app.handle().clone(), transitioning.clone());
             }
 
             let handle = app.handle().clone();
@@ -734,8 +787,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{approach, turn_toward};
+    use super::{approach, ease_in_out_cubic, turn_toward};
     use std::f64::consts::PI;
+
+    #[test]
+    fn ease_endpoints_and_midpoint() {
+        assert!((ease_in_out_cubic(0.0) - 0.0).abs() < 1e-9);
+        assert!((ease_in_out_cubic(1.0) - 1.0).abs() < 1e-9);
+        assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-9); // symmetric
+        assert!(ease_in_out_cubic(0.25) < 0.25); // slow start
+        assert_eq!(ease_in_out_cubic(1.5), 1.0); // clamped
+    }
 
     #[test]
     fn approach_ramps_and_snaps() {
