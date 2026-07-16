@@ -469,6 +469,18 @@ impl AppState {
         self.persist_config(&cfg);
     }
 
+    pub fn is_pet_movable(&self) -> bool {
+        self.config.lock().unwrap().pet_movable
+    }
+
+    /// Returns the new movable state, persisted. Gates only autonomous wandering.
+    pub fn toggle_pet_movable(&self) -> bool {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.pet_movable = !cfg.pet_movable;
+        self.persist_config(&cfg);
+        cfg.pet_movable
+    }
+
     pub fn set_config(&self, new: Config) {
         let mut cfg = self.config.lock().unwrap();
         *cfg = new;

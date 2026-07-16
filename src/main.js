@@ -30,8 +30,13 @@ await listen("buddy://mood", (e) => {
   document.body.dataset.mood = e.payload;
 });
 
+// Persist position, debounced — onMoved fires on every move event, so a drag (or
+// the pet's autonomous wandering) would otherwise spam the disk. Save ~400ms after
+// movement settles.
+let moveTimer = null;
 await win.onMoved(({ payload }) => {
-  invoke("save_position", { x: payload.x, y: payload.y });
+  clearTimeout(moveTimer);
+  moveTimer = setTimeout(() => invoke("save_position", { x: payload.x, y: payload.y }), 400);
 });
 
 let panelOpen = false;

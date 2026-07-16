@@ -60,6 +60,10 @@ pub struct Config {
     /// Whether the pet emits reaction speech bubbles. Default on.
     #[serde(default = "default_true")]
     pub pet_talks: bool,
+    /// Whether the pet autonomously wanders around the screen. Default on. (Dragging
+    /// and screen-follow are always on regardless.)
+    #[serde(default = "default_true")]
+    pub pet_movable: bool,
     /// BYOK AI unlock — a Phase 2 concern; hard-defaulted off here.
     #[serde(default)]
     pub ai_enabled: bool,
@@ -85,6 +89,7 @@ impl Default for Config {
             onboarding_completed: false,
             pet_hidden: false,
             pet_talks: true,
+            pet_movable: true,
             ai_enabled: false,
             lifetime_prompt_sessions: 0,
             enabled_sources: default_sources(),
@@ -137,6 +142,7 @@ mod tests {
     fn defaults_are_sane() {
         let c = Config::default();
         assert_eq!(c.character_id, "spark");
+        assert!(c.pet_movable);
         assert!(!c.ai_enabled);
         assert!(c.source_enabled("git"));
         assert!(c.source_enabled("battery"));

@@ -200,6 +200,77 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
     });
 }
 
+/// Autonomous wandering (Shimeji-style): when the pet is "movable", it ambles to a
+/// random spot on its current screen every several seconds. Gated ONLY on the
+/// movable toggle — dragging and screen-follow stay live in both states. Pauses
+/// while the pet is hidden or the activity panel is open (window grown wide).
+fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        // Tiny xorshift64 seeded from the clock — no rng crate. Lives inside the
+        // thread so it's owned by (not borrowed across) the spawned closure.
+        let mut rng: u64 = now_ms().wrapping_mul(0x9E3779B97F4A7C15) | 1;
+        let mut next = |bound: u32| -> i32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if bound == 0 { 0 } else { (rng % bound as u64) as i32 }
+        };
+        loop {
+        // Randomized 5–15s between wanders.
+        std::thread::sleep(std::time::Duration::from_millis(5_000 + (next(10_000) as u64)));
+        if !state.is_pet_movable() || !window.is_visible().unwrap_or(false) {
+            continue;
+        }
+        // Skip while the activity panel is open (the window grows to 360 logical;
+        // the resting pet is 160). Compare logical width, scale-independent.
+        let logical_w = match (window.inner_size(), window.scale_factor()) {
+            (Ok(sz), Ok(sf)) if sf > 0.0 => sz.width as f64 / sf,
+            _ => 0.0,
+        };
+        if logical_w > 200.0 {
+            continue;
+        }
+        let (Ok(Some(monitor)), Ok(pos)) = (window.current_monitor(), window.outer_position()) else {
+            continue;
+        };
+        let (max_x, max_y) = window_bounds(&window, &monitor);
+        if max_x == 0 && max_y == 0 {
+            continue;
+        }
+        // Amble a moderate hop (≈30% of the screen) rather than teleporting.
+        let cur_x = (pos.x - monitor.position().x).clamp(0, max_x);
+        let cur_y = (pos.y - monitor.position().y).clamp(0, max_y);
+        let span_x = (max_x / 3).max(1);
+        let span_y = (max_y / 3).max(1);
+        let tgt_x = (cur_x + next((span_x * 2) as u32) - span_x).clamp(0, max_x);
+        let tgt_y = (cur_y + next((span_y * 2) as u32) - span_y).clamp(0, max_y);
+
+        // Glide there, eased, ~800ms — yielding if a screen-follow hop changes the
+        // monitor mid-glide, or the user hides / freezes the pet.
+        const STEPS: i32 = 24;
+        for i in 1..=STEPS {
+            std::thread::sleep(std::time::Duration::from_millis(33));
+            if !state.is_pet_movable() || !window.is_visible().unwrap_or(false) {
+                break;
+            }
+            match window.current_monitor() {
+                Ok(Some(m)) if m.position() == monitor.position() => {}
+                _ => break, // moved to another display — let screen-follow own it
+            }
+            // easeInOutQuad
+            let t = i as f64 / STEPS as f64;
+            let e = if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
+            let x = cur_x + ((tgt_x - cur_x) as f64 * e).round() as i32;
+            let y = cur_y + ((tgt_y - cur_y) as f64 * e).round() as i32;
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                monitor.position().x + x,
+                monitor.position().y + y,
+            ));
+        }
+        }
+    });
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -388,7 +459,9 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     order_front(&window);
                 }
-                // Follow the active screen across multiple monitors afterward.
+                // Autonomous wandering (movable pet), then follow the active screen
+                // across monitors. Wander gets its own window handle clone.
+                spawn_wander(window.clone(), shared.clone());
                 spawn_screen_follow(window);
                 // Keep re-asserting front on the active space (incl. fullscreen).
                 #[cfg(target_os = "macos")]
@@ -425,18 +498,25 @@ pub fn run() {
             {
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::TrayIconBuilder;
+                // Labels reflect current state (dynamic): the action to take, not the state.
+                let hidden = shared.is_pet_hidden();
+                let movable = shared.is_pet_movable();
                 let character = MenuItem::with_id(app, "character", "Character & Level\u{2026}", true, None::<&str>)?;
-                let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Hide / show pet", true, None::<&str>)?;
+                let toggle_pet = MenuItem::with_id(app, "toggle_pet", if hidden { "Show pet" } else { "Hide pet" }, true, None::<&str>)?;
+                let wander = MenuItem::with_id(app, "wander", if movable { "Make immovable" } else { "Make movable" }, true, None::<&str>)?;
                 let quiet = MenuItem::with_id(app, "quiet", "Quiet the pet (toggle bubbles)", true, None::<&str>)?;
                 let mute = MenuItem::with_id(app, "mute", "Mute / unmute notifications", true, None::<&str>)?;
                 let snooze = MenuItem::with_id(app, "snooze", "Snooze notifications 30 min", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit claude-desk-buddy", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&character, &toggle_pet, &quiet, &mute, &snooze, &quit])?;
+                let menu = Menu::with_items(app, &[&character, &toggle_pet, &wander, &quiet, &mute, &snooze, &quit])?;
+                // Cloned handles so the event closure can update labels in place.
+                let toggle_pet_h = toggle_pet.clone();
+                let wander_h = wander.clone();
                 let _tray = TrayIconBuilder::with_id("buddy-tray")
                     .icon(app.default_window_icon().unwrap().clone())
                     .tooltip("claude-desk-buddy")
                     .menu(&menu)
-                    .on_menu_event(|app, event| match event.id().as_ref() {
+                    .on_menu_event(move |app, event| match event.id().as_ref() {
                         "quit" => app.exit(0),
                         "character" => {
                             let _ = app.emit("buddy://open-panel", ());
@@ -455,7 +535,13 @@ pub fn run() {
                                     order_front(&w);
                                 }
                                 app.state::<Arc<AppState>>().set_pet_hidden(hide);
+                                let _ = toggle_pet_h.set_text(if hide { "Show pet" } else { "Hide pet" });
                             }
+                        }
+                        // Toggle autonomous wandering (dragging + screen-follow stay on).
+                        "wander" => {
+                            let movable = app.state::<Arc<AppState>>().toggle_pet_movable();
+                            let _ = wander_h.set_text(if movable { "Make immovable" } else { "Make movable" });
                         }
                         "quiet" => {
                             let talks = app.state::<Arc<AppState>>().toggle_pet_talks();
