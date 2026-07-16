@@ -97,17 +97,34 @@ fn window_bounds(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> (i3
     (max_x, max_y)
 }
 
-/// Advance a walking position toward `target` by at most `step` pixels (constant
-/// speed → a real stride, not an ease). Returns the new position and whether the
-/// target was reached this step. Pure, so the walk math is unit-tested.
-fn walk_step(bx: f64, by: f64, tx: f64, ty: f64, step: f64) -> (f64, f64, bool) {
-    let (dx, dy) = (tx - bx, ty - by);
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist <= step || dist == 0.0 {
-        (tx, ty, true)
+/// Move `cur` toward `target` by at most `max_step` (used to ramp speed smoothly —
+/// acceleration/deceleration instead of instant velocity changes). Pure.
+fn approach(cur: f64, target: f64, max_step: f64) -> f64 {
+    let d = target - cur;
+    if d.abs() <= max_step {
+        target
     } else {
-        (bx + dx / dist * step, by + dy / dist * step, false)
+        cur + d.signum() * max_step
     }
+}
+
+/// Rotate `heading` toward `desired` by at most `max_delta` radians, taking the
+/// shortest arc across the ±π wrap (so turns curve the short way, never spin).
+/// Result normalized to (-π, π]. Pure, so the steering is unit-tested.
+fn turn_toward(heading: f64, desired: f64, max_delta: f64) -> f64 {
+    use std::f64::consts::PI;
+    // Shortest signed angular difference in (-π, π].
+    let mut diff = (desired - heading) % (2.0 * PI);
+    if diff > PI {
+        diff -= 2.0 * PI;
+    } else if diff <= -PI {
+        diff += 2.0 * PI;
+    }
+    let step = diff.clamp(-max_delta, max_delta);
+    let mut h = heading + step;
+    // Normalize to (-π, π].
+    h = (h + PI).rem_euclid(2.0 * PI) - PI;
+    h
 }
 
 /// Place the window on the monitor the cursor is currently on, at the saved
@@ -156,14 +173,22 @@ fn spawn_keep_on_top(app: tauri::AppHandle) {
                 if !w.is_visible().unwrap_or(false) {
                     return;
                 }
-                // Safety net: if the pet has ended up off ALL monitors (a bad saved
-                // offset, a multi-monitor glitch, a wander/drag edge case), pull it
-                // back onto a screen so it can never get stuck invisible.
-                if let Ok(pos) = w.outer_position() {
+                // Safety net: if the pet's rect intersects NO monitor (a bad saved
+                // offset, a drag off-screen), pull it back so it can't get stuck
+                // invisible. Uses explicit rect-intersection over available_monitors
+                // (all physical px) rather than monitor_from_point, which gave flaky
+                // false-negatives that fought the walker.
+                if let (Ok(pos), Ok(mons)) = (w.outer_position(), w.available_monitors()) {
                     let sz = w.outer_size().unwrap_or(tauri::PhysicalSize::new(320, 320));
-                    let cx = pos.x as f64 + sz.width as f64 / 2.0;
-                    let cy = pos.y as f64 + sz.height as f64 / 2.0;
-                    if matches!(w.monitor_from_point(cx, cy), Ok(None) | Err(_)) {
+                    let (wx, wy, ww, wh) = (pos.x, pos.y, sz.width as i32, sz.height as i32);
+                    let on_screen = mons.iter().any(|m| {
+                        let (mp, ms) = (m.position(), m.size());
+                        wx < mp.x + ms.width as i32
+                            && wx + ww > mp.x
+                            && wy < mp.y + ms.height as i32
+                            && wy + wh > mp.y
+                    });
+                    if !mons.is_empty() && !on_screen {
                         place_on_current_screen(&w);
                     }
                 }
@@ -224,17 +249,26 @@ fn spawn_screen_follow(window: tauri::WebviewWindow) {
     });
 }
 
-/// Autonomous walking: when the pet is "movable", it strolls continuously around
-/// its current screen — constant-speed strides toward moderate targets, a gentle
-/// footstep bob, and organic pauses — rather than jumping on a fixed cadence.
-/// Gated ONLY on the movable toggle; dragging and screen-follow stay live in both
-/// states (an external move is detected and the walk resumes from there). Pauses
-/// while the pet is hidden or the activity panel is open.
+/// Autonomous walking: when the pet is "movable", it strolls smoothly around its
+/// current screen — even ~60fps pacing, a steered (curving) heading, eased
+/// acceleration/deceleration, a gentle speed-scaled footstep bob, and organic
+/// pauses. Gated ONLY on the movable toggle; dragging and screen-follow stay live
+/// in both states (an external move is detected and the walk resumes from there).
+/// Pauses while the pet is hidden or the activity panel is open.
 fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
-    const TICK_MS: u64 = 33; // ~30fps
-    const DT: f64 = TICK_MS as f64 / 1000.0;
-    const BOB_AMP: f64 = 3.0; // px
-    const BOB_HZ: f64 = 1.6; // footfalls/sec
+    use std::f64::consts::PI;
+    use std::time::{Duration, Instant};
+    const FRAME: Duration = Duration::from_micros(16_667); // ~60fps
+    const CRUISE: f64 = 90.0; // px/s stroll speed
+    const ACCEL: f64 = 200.0; // px/s^2 (reaches cruise in ~0.45s)
+    const MAX_TURN: f64 = 2.8; // rad/s (~160°/s) — gentle curves
+    const BRAKE_DIST: f64 = 70.0; // start slowing this far from a rest waypoint
+    // Arrival radius must exceed the cruise turning radius (v/ω ≈ 90/2.8 ≈ 32px),
+    // else the pet can orbit a waypoint it can't turn tightly enough to reach.
+    const ARRIVE_PX: f64 = 45.0;
+    const LEG_TIMEOUT_S: f64 = 8.0; // re-plan if a leg drags on (anti-orbit safety)
+    const BOB_AMP: f64 = 2.5;
+    const BOB_HZ: f64 = 2.0;
     const RESYNC_PX: f64 = 8.0; // divergence that means "something else moved us"
 
     std::thread::spawn(move || {
@@ -247,103 +281,139 @@ fn spawn_wander(window: tauri::WebviewWindow, state: Arc<AppState>) {
             if bound == 0 { 0 } else { (rng % bound as u64) as u32 }
         };
 
-        // Internal walking state, in ABSOLUTE physical pixels (un-bobbed base).
-        let mut base: Option<(f64, f64)> = None;
+        // Motion state, in ABSOLUTE physical pixels (un-bobbed).
+        let mut pos: Option<(f64, f64)> = None;
         let mut target: Option<(f64, f64)> = None;
-        let mut speed = 85.0f64; // px/s, re-rolled per segment
-        let mut resting_until = 0u64;
-        let mut phase = 0.0f64; // bob phase (radians)
+        let mut rest_at_target = false;
+        let mut heading = 0.0f64; // radians
+        let mut speed = 0.0f64; // px/s (eased)
+        let mut rest_s = 0.0f64; // remaining rest, seconds
+        let mut leg_s = 0.0f64; // time on the current leg (anti-orbit timeout)
+        let mut phase = 0.0f64; // bob phase
         let mut last_set = (i32::MIN, i32::MIN);
+        let mut prev = Instant::now();
 
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            let frame_start = Instant::now();
+            // Real elapsed time, clamped so a late/paused frame never jumps the pet.
+            let dt = (frame_start - prev).as_secs_f64().min(0.05);
+            prev = frame_start;
 
-            // Guards — clear walk state so we re-sync cleanly on resume.
-            if !state.is_pet_movable() || !window.is_visible().unwrap_or(false) {
-                base = None;
-                target = None;
-                continue;
-            }
-            let logical_w = match (window.inner_size(), window.scale_factor()) {
-                (Ok(sz), Ok(sf)) if sf > 0.0 => sz.width as f64 / sf,
-                _ => 0.0,
+            // Guards — clear state so we re-sync cleanly on resume.
+            let paused_logical = match (window.inner_size(), window.scale_factor()) {
+                (Ok(sz), Ok(sf)) if sf > 0.0 => sz.width as f64 / sf > 200.0,
+                _ => false,
             };
-            if logical_w > 200.0 {
-                base = None;
+            if !state.is_pet_movable() || !window.is_visible().unwrap_or(false) || paused_logical {
+                pos = None;
                 target = None;
+                speed = 0.0;
+                pace(frame_start, FRAME);
                 continue;
             }
-            let (Ok(Some(monitor)), Ok(pos)) = (window.current_monitor(), window.outer_position())
+            let (Ok(Some(monitor)), Ok(wpos)) = (window.current_monitor(), window.outer_position())
             else {
+                pace(frame_start, FRAME);
                 continue;
             };
             let (max_x, max_y) = window_bounds(&window, &monitor);
             if max_x == 0 && max_y == 0 {
+                pace(frame_start, FRAME);
                 continue;
             }
             let (mx, my) = (monitor.position().x, monitor.position().y);
-            let lo_x = mx as f64;
-            let lo_y = my as f64;
-            let hi_x = (mx + max_x) as f64;
-            let hi_y = (my + max_y) as f64;
+            let (lo_x, lo_y) = (mx as f64, my as f64);
+            let (hi_x, hi_y) = ((mx + max_x) as f64, (my + max_y) as f64);
 
-            // External-move detection: if the window isn't where we last put it (the
-            // user dragged it, or screen-follow hopped it), adopt the actual spot and
-            // pick a fresh target so walking resumes naturally from there.
+            // External-move detection (drag / screen-follow hop): adopt the actual
+            // spot and re-plan so walking resumes naturally from there.
             let external = last_set == (i32::MIN, i32::MIN)
-                || (pos.x - last_set.0).abs() as f64 > RESYNC_PX
-                || (pos.y - last_set.1).abs() as f64 > RESYNC_PX;
-            if base.is_none() || external {
-                base = Some((pos.x as f64, pos.y as f64));
+                || (wpos.x - last_set.0).abs() as f64 > RESYNC_PX
+                || (wpos.y - last_set.1).abs() as f64 > RESYNC_PX;
+            if pos.is_none() || external {
+                pos = Some((wpos.x as f64, wpos.y as f64));
                 target = None;
+                speed = 0.0;
             }
-            let (mut bx, mut by) = base.unwrap();
-            bx = bx.clamp(lo_x, hi_x);
-            by = by.clamp(lo_y, hi_y);
+            let (mut px, mut py) = pos.unwrap();
+            px = px.clamp(lo_x, hi_x);
+            py = py.clamp(lo_y, hi_y);
 
-            // Resting — hold still (bob paused).
-            if now_ms() < resting_until {
-                base = Some((bx, by));
+            // Resting — ease speed to zero and hold; skip the window move entirely.
+            if rest_s > 0.0 {
+                rest_s -= dt;
+                speed = approach(speed, 0.0, ACCEL * dt);
+                pos = Some((px, py));
+                pace(frame_start, FRAME);
                 continue;
             }
 
-            // Need a target? Pick a moderate hop within the monitor, and a stroll speed.
+            // Pick a waypoint (moderate hop) when we don't have one.
             if target.is_none() {
                 let r = |n: &mut dyn FnMut(u32) -> u32| n(1_000_000) as f64 / 1_000_000.0;
                 let reach_x = (max_x as f64 * 0.45).max(60.0);
                 let reach_y = (max_y as f64 * 0.45).max(60.0);
-                let tx = (bx + (r(&mut next) * 2.0 - 1.0) * reach_x).clamp(lo_x, hi_x);
-                let ty = (by + (r(&mut next) * 2.0 - 1.0) * reach_y).clamp(lo_y, hi_y);
+                let tx = (px + (r(&mut next) * 2.0 - 1.0) * reach_x).clamp(lo_x, hi_x);
+                let ty = (py + (r(&mut next) * 2.0 - 1.0) * reach_y).clamp(lo_y, hi_y);
                 target = Some((tx, ty));
-                speed = 70.0 + r(&mut next) * 30.0; // 70–100 px/s
+                rest_at_target = next(100) < 40; // ~40% of legs end in a pause
+                leg_s = 0.0;
             }
+            leg_s += dt;
             let (tx, ty) = target.unwrap();
+            let (dx, dy) = (tx - px, ty - py);
+            let dist = (dx * dx + dy * dy).sqrt();
 
-            // One stride toward the target.
-            let (nx, ny, arrived) = walk_step(bx, by, tx, ty, speed * DT);
-            base = Some((nx, ny));
-
-            if arrived {
+            // Reached it (or a leg dragged on — anti-orbit)? Rest, or flow onward.
+            if dist <= ARRIVE_PX || leg_s > LEG_TIMEOUT_S {
                 target = None;
-                phase = 0.0;
-                // ~55% of the time, pause for a moment before the next stroll.
-                if next(100) < 55 {
-                    resting_until = now_ms() + 1_200 + next(2_800) as u64;
+                if rest_at_target {
+                    rest_s = 1.2 + next(2_300) as f64 / 1000.0; // 1.2–3.5s
                 }
-                let _ = window.set_position(tauri::PhysicalPosition::new(nx.round() as i32, ny.round() as i32));
-                last_set = (nx.round() as i32, ny.round() as i32);
+                pos = Some((px, py));
+                pace(frame_start, FRAME);
                 continue;
             }
 
-            // Footstep bob overlaid on the committed position (gait), clamped on-screen.
-            phase += 2.0 * std::f64::consts::PI * BOB_HZ * DT;
-            let bob = phase.sin() * BOB_AMP;
-            let cx = nx.clamp(lo_x, hi_x).round() as i32;
+            // Steer the heading toward the waypoint (curved turns), and ease speed:
+            // brake within BRAKE_DIST of a rest waypoint, else cruise.
+            heading = turn_toward(heading, dy.atan2(dx), MAX_TURN * dt);
+            let want = if rest_at_target && dist < BRAKE_DIST {
+                (CRUISE * (dist / BRAKE_DIST)).max(12.0)
+            } else {
+                CRUISE
+            };
+            speed = approach(speed, want, ACCEL * dt);
+
+            // Advance, clamp on-screen; a clamp against an edge → re-plan (turn away).
+            let nx = (px + heading.cos() * speed * dt).clamp(lo_x, hi_x);
+            let ny = (py + heading.sin() * speed * dt).clamp(lo_y, hi_y);
+            if ((nx <= lo_x || nx >= hi_x) && dx.abs() > 1.0)
+                || ((ny <= lo_y || ny >= hi_y) && dy.abs() > 1.0)
+            {
+                target = None;
+            }
+            pos = Some((nx, ny));
+
+            // Footstep bob, amplitude scaled by current speed (flat at rest).
+            phase += 2.0 * PI * BOB_HZ * dt;
+            let bob = phase.sin() * BOB_AMP * (speed / CRUISE).min(1.0);
+            let cx = nx.round() as i32;
             let cy = (ny + bob).clamp(lo_y, hi_y).round() as i32;
             let _ = window.set_position(tauri::PhysicalPosition::new(cx, cy));
             last_set = (cx, cy);
+
+            pace(frame_start, FRAME);
         }
     });
+}
+
+/// Sleep the remainder of a fixed frame budget (even pacing; no pile-up if late).
+fn pace(frame_start: std::time::Instant, frame: std::time::Duration) {
+    let elapsed = frame_start.elapsed();
+    if elapsed < frame {
+        std::thread::sleep(frame - elapsed);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -658,25 +728,25 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::walk_step;
+    use super::{approach, turn_toward};
+    use std::f64::consts::PI;
 
     #[test]
-    fn walk_step_advances_constant_speed() {
-        // Straight right: moves exactly `step`, not arrived.
-        let (x, y, arrived) = walk_step(0.0, 0.0, 100.0, 0.0, 10.0);
-        assert!((x - 10.0).abs() < 1e-9 && y == 0.0 && !arrived);
-        // Diagonal: displacement magnitude equals step (constant speed).
-        let (x, y, arrived) = walk_step(0.0, 0.0, 30.0, 40.0, 5.0);
-        assert!(((x * x + y * y).sqrt() - 5.0).abs() < 1e-9 && !arrived);
+    fn approach_ramps_and_snaps() {
+        assert!((approach(0.0, 100.0, 10.0) - 10.0).abs() < 1e-9); // ramp up
+        assert!((approach(100.0, 0.0, 10.0) - 90.0).abs() < 1e-9); // ramp down
+        assert!((approach(5.0, 7.0, 10.0) - 7.0).abs() < 1e-9); // within step → snap
     }
 
     #[test]
-    fn walk_step_snaps_on_arrival() {
-        // Within one step → arrive exactly on target.
-        let (x, y, arrived) = walk_step(0.0, 0.0, 3.0, 4.0, 5.0);
-        assert!(arrived && (x - 3.0).abs() < 1e-9 && (y - 4.0).abs() < 1e-9);
-        // Already there.
-        let (_, _, arrived) = walk_step(7.0, 7.0, 7.0, 7.0, 2.0);
-        assert!(arrived);
+    fn turn_toward_takes_shortest_arc() {
+        // Turn toward +90°, limited to 30°.
+        assert!((turn_toward(0.0, PI / 2.0, PI / 6.0) - PI / 6.0).abs() < 1e-9);
+        // Across the wrap: from +170° toward -170° is +20° (short way), not -340°.
+        let h = turn_toward(170f64.to_radians(), (-170f64).to_radians(), 90f64.to_radians());
+        assert!((h - (-170f64).to_radians()).abs() < 1e-9, "h={h}");
+        // Within max_delta → reaches desired exactly (normalized).
+        let h = turn_toward(0.0, 0.3, 1.0);
+        assert!((h - 0.3).abs() < 1e-9);
     }
 }
